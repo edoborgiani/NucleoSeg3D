@@ -23,8 +23,12 @@ layers on the main thread. Nothing here touches Qt or napari.
 
 Differences from the notebooks (prototype):
 
-- the marker contrast is always the calibrated one (``calibrated_contrast =
-  True``): the napari window to set it by hand blocks, it is not available yet;
+- the contrast is calibrated from each channel's histogram (or reused from
+  the setup file); with ``manual_contrast`` the run pauses (`ContrastRequest`)
+  and the contrast / gamma of every channel is set by hand in the app's own
+  napari window, starting from those values. The hand-set values are kept for
+  every channel, NUCLEI included (the notebooks replace the NUCLEI contrast
+  with the calibrated one);
 - the ROI is typed in the panel or drawn on the preview in the app's own
   napari window (not in a separate blocking window);
 - the inline plots are not drawn; they are saved as PNG next to the results;
@@ -36,6 +40,7 @@ from __future__ import annotations
 import gc
 import json
 import os
+import threading
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
@@ -71,6 +76,35 @@ class Layer:
 
 
 @dataclass
+class ContrastRequest:
+    """The run waits for the contrast / gamma of every channel (hand-set
+    contrast). ``channels``: one dict per channel, in the order of the stain
+    table: ``condition``, ``marker``, ``colormap``, ``data`` (Z, Y, X, uint8,
+    the 0-255 scale the contrast refers to), ``cont_min``, ``cont_max``,
+    ``gamma`` (the starting values: saved or calibrated). The GUI answers
+    with `answer` (``{condition: (cont_min, cont_max, gamma)}``) or `cancel`;
+    the pipeline thread waits in `wait`."""
+    channels: list
+    scale: tuple
+    translate: tuple | None
+    note: str = ""
+    _event: threading.Event = field(default_factory=threading.Event, repr=False)
+    _values: dict | None = field(default=None, repr=False)
+
+    def answer(self, values):
+        self._values = dict(values)
+        self._event.set()
+
+    def cancel(self):
+        self._values = None
+        self._event.set()
+
+    def wait(self):
+        self._event.wait()
+        return self._values
+
+
+@dataclass
 class Finished:
     output_dir: str
     n_cells: int
@@ -93,6 +127,7 @@ class RunSettings:
     voxel_size: tuple = (None, None, None)  # (X, Y, Z) um, used only where the file has none
     name_setup: str = "experiment"
     use_setup: bool = True
+    manual_contrast: bool = False          # set the contrast / gamma by hand (ContrastRequest)
     nuclei_diameter: float = 8.0
     cell_diameter: float = 20.0
     trig_cellpose: bool = False
@@ -397,6 +432,71 @@ def _load(s, input_file, opt, stain_dict):
                 is_2d=is_2d, im=im, stain_df=stain_df, translate=translate)
 
 
+def _manual_contrast(s, im_original, stain_complete_df, original_stain_complete_df, scale,
+                     translate, nuclear_label):
+    """Hand-set contrast (``s.manual_contrast``): yield a `ContrastRequest`
+    with every channel at its current (saved or calibrated) values, wait for
+    the answer, write it into both stain tables and ``<name_setup>_setup.csv``.
+    Returns False if the run was stopped at the window."""
+    from helpers import notebook_helpers as nh
+    from helpers.notebook_helpers import _napari_colormap
+
+    channels = []
+    for c, condition in enumerate(stain_complete_df.index):
+        row = stain_complete_df.loc[condition]
+        channels.append(dict(
+            condition=condition, marker=row["Marker"], colormap=_napari_colormap(row["Color"]),
+            data=nh._normalize_channel_to_uint8_view(im_original[..., c]),
+            cont_min=int(row["Cont_min"]), cont_max=int(row["Cont_max"]),
+            gamma=float(row["Gamma"])))
+    request = ContrastRequest(
+        channels=channels, scale=scale, translate=translate,
+        note=(f"{nuclear_label} start at the contrast the segmentation was validated with "
+              "(calibrated from their histogram); changing them departs from the validated "
+              "settings."))
+    print("Waiting for the contrast and gamma of each channel (napari window)…")
+    yield request
+    values = request.wait()
+    del channels, request
+    if values is None:
+        print("Stopped at the contrast window.")
+        return False
+
+    for condition, (cont_min, cont_max, gamma) in values.items():
+        cont_min = int(np.clip(round(cont_min), 0, 254))
+        cont_max = int(np.clip(round(cont_max), cont_min + 1, 255))
+        for df in (stain_complete_df, original_stain_complete_df):
+            df.loc[condition, "Cont_min"] = cont_min
+            df.loc[condition, "Cont_max"] = cont_max
+            df.loc[condition, "Gamma"] = round(float(gamma), 3)
+    print("Contrast and gamma set by hand:")
+    print(stain_complete_df[["Marker", "Cont_min", "Cont_max", "Gamma"]].to_string())
+    _save_setup_csv(s.name_setup, stain_complete_df)
+    return True
+
+
+def _save_setup_csv(name_setup, stain_complete_df):
+    """Save the contrast / gamma in ``<name_setup>_setup.csv`` (the notebooks'
+    setup file, reused by the next image of the experiment): the rows of these
+    channels are replaced, the other saved rows kept."""
+    import pandas as pd
+
+    keys = ["Condition", "Marker", "Laser"]
+    columns = keys + ["Cont_min", "Cont_max", "Gamma"]
+    current = stain_complete_df.reset_index()[columns].astype({k: str for k in keys})
+    path = f"{name_setup}_setup.csv"
+    if os.path.exists(path):
+        try:
+            saved = pd.read_csv(path, dtype={k: str for k in keys})[columns]
+            current_keys = set(map(tuple, current[keys].to_numpy()))
+            saved = saved[[tuple(k) not in current_keys for k in saved[keys].to_numpy()]]
+            current = pd.concat([saved, current], ignore_index=True)
+        except Exception as error:  # noqa: BLE001 - an unreadable file is replaced
+            print(f"Could not read {path} ({error}): it is replaced.")
+    current.sort_values(by="Condition").to_csv(path, index=False)
+    print(f"Contrast setup saved: {os.path.abspath(path)}")
+
+
 def _write_run_record(s, input_file, output_dir, opt, **extra):
     from helpers import notebook_helpers as nh
 
@@ -523,6 +623,12 @@ def _run_nuclei(s, input_file, output_dir):
     osx.adapt_to_histograms(im['Original image'], stain_complete_df, opt)
     osx.set_nuclei_contrast(im['Original image'], stain_complete_df,
                             original_stain_complete_df, opt)
+    if s.manual_contrast:
+        confirmed = yield from _manual_contrast(
+            s, im['Original image'], stain_complete_df, original_stain_complete_df,
+            scale_original, translate, "NUCLEI")
+        if not confirmed:
+            return
     print(stain_complete_df.to_string())
     nuclei_diameter, zooms, cyto_factor, adapt_changes = osx.adapt_to_image(
         im['Original image'], stain_complete_df, (r_Z, r_Y, r_X),
@@ -774,6 +880,12 @@ def _run_ld(s, input_file, output_dir):
     osld.set_nuclear_contrast(im['Original image'], stain_complete_df,
                               original_stain_complete_df, opt, nuclear_conditions)
     osld.adapt_to_histograms(im['Original image'], stain_complete_df, opt, nuclear_conditions)
+    if s.manual_contrast:
+        confirmed = yield from _manual_contrast(
+            s, im['Original image'], stain_complete_df, original_stain_complete_df,
+            scale_original, translate, "The nuclear markers")
+        if not confirmed:
+            return
     print(stain_complete_df.to_string())
     nuclei_diameter, zooms, adapt_changes = osld.adapt_to_image(
         im['Original image'], stain_complete_df, (r_Z, r_Y, r_X),

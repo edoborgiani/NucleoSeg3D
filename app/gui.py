@@ -46,6 +46,7 @@ from qtpy.QtWidgets import (  # noqa: E402
     QButtonGroup,
     QCheckBox,
     QComboBox,
+    QDialog,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
@@ -469,6 +470,116 @@ class LDStainTable(StainTable):
 
 
 # --------------------------------------------------------------------------
+# Hand-set contrast
+# --------------------------------------------------------------------------
+
+class ContrastDialog(QDialog):
+    """Small window shown while the run waits for the contrast / gamma: the
+    channels are napari layers ('Contrast ...'), adjusted with napari's own
+    layer controls; this window shows their values and confirms them.
+    Closing it confirms too (as closing the notebook's setup viewer)."""
+
+    def __init__(self, panel, request, layers):
+        super().__init__(panel)
+        self.setWindowTitle("Contrast and gamma")
+        self.setWindowFlags(Qt.Tool)  # stays above the napari window, no taskbar entry
+        self.setModal(False)
+        self._panel, self._request, self._layers = panel, request, layers
+        self._done = False
+
+        layout = QVBoxLayout(self)
+        intro = QLabel(
+            "Select a <b>Contrast …</b> layer in the napari layer list and set its "
+            "<b>contrast limits</b> and <b>gamma</b> in the layer controls (top left). "
+            "Each channel starts at its suggested value. Press <b>Confirm and continue</b> "
+            "when every channel looks right.")
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+        if request.note:
+            note = QLabel(f"<i>{request.note}</i>")
+            note.setWordWrap(True)
+            layout.addWidget(note)
+
+        grid = QGridLayout()
+        for col, title in enumerate(("Channel", "Contrast min – max", "Gamma")):
+            grid.addWidget(QLabel(f"<b>{title}</b>"), 0, col)
+        self._value_labels = []
+        for row, (channel, layer) in enumerate(zip(request.channels, layers), start=1):
+            select = QPushButton(f"{channel['condition']} ({channel['marker']})")
+            select.setFlat(True)
+            select.setToolTip("Select this layer in napari")
+            select.clicked.connect(lambda _=False, l=layer: self._select(l))
+            limits, gamma = QLabel(), QLabel()
+            grid.addWidget(select, row, 0)
+            grid.addWidget(limits, row, 1)
+            grid.addWidget(gamma, row, 2)
+            self._value_labels.append((limits, gamma))
+            layer.events.contrast_limits.connect(self._refresh)
+            layer.events.gamma.connect(self._refresh)
+        layout.addLayout(grid)
+
+        buttons = QHBoxLayout()
+        reset = QPushButton("Reset to suggested")
+        reset.clicked.connect(self._reset)
+        confirm = QPushButton("Confirm and continue")
+        confirm.setDefault(True)
+        confirm.clicked.connect(self.confirm)
+        buttons.addWidget(reset)
+        buttons.addStretch(1)
+        buttons.addWidget(confirm)
+        layout.addLayout(buttons)
+        self._refresh()
+        if layers:
+            self._select(layers[0])
+
+    def _select(self, layer):
+        viewer = self._panel.viewer
+        if layer in viewer.layers:
+            viewer.layers.selection.active = layer
+
+    def _refresh(self, event=None):
+        for layer, (limits, gamma) in zip(self._layers, self._value_labels):
+            lo, hi = layer.contrast_limits
+            limits.setText(f"{lo:.0f} – {hi:.0f}")
+            gamma.setText(f"{layer.gamma:.2f}")
+
+    def _reset(self):
+        for channel, layer in zip(self._request.channels, self._layers):
+            layer.contrast_limits = (channel["cont_min"], channel["cont_max"])
+            layer.gamma = channel["gamma"]
+
+    def confirm(self):
+        values = {channel["condition"]: (*layer.contrast_limits, layer.gamma)
+                  for channel, layer in zip(self._request.channels, self._layers)}
+        self._finish(values)
+
+    def cancel(self):
+        self._finish(None)
+
+    def _finish(self, values):
+        if self._done:
+            return
+        self._done = True
+        for layer in self._layers:
+            try:
+                layer.events.contrast_limits.disconnect(self._refresh)
+                layer.events.gamma.disconnect(self._refresh)
+            except Exception:
+                pass
+        if values is None:
+            self._request.cancel()
+        else:
+            self._request.answer(values)
+        self._panel._contrast_closed(self._layers, confirmed=values is not None)
+        self.close()
+
+    def closeEvent(self, event):
+        if not self._done:
+            self.confirm()
+        event.accept()
+
+
+# --------------------------------------------------------------------------
 # The panel
 # --------------------------------------------------------------------------
 
@@ -487,6 +598,7 @@ class SegmentationPanel(QWidget):
         self._preview_layers = []       # the whole image, for drawing the ROI
         self._roi_layer = None          # the yellow ROI rectangle
         self._syncing_roi = False
+        self._contrast_dialog = None    # open while the run waits for the contrast
         self._build_ui()
         self._on_mode_changed()
 
@@ -595,8 +707,14 @@ class SegmentationPanel(QWidget):
                                    "<name>_setup.csv).")
         self.use_setup = QCheckBox("Reuse the saved stain table and contrast")
         self.use_setup.setChecked(True)
+        self.manual_contrast = QCheckBox("Set the contrast and gamma by hand")
+        self.manual_contrast.setToolTip(
+            "The run pauses after the contrast step: every channel is shown in napari at its "
+            "suggested (calibrated or saved) contrast and gamma; adjust them with napari's layer "
+            "controls, then press Confirm. The values are saved in <name>_setup.csv.")
         setup.addRow("Experiment name", self.name_setup)
         setup.addRow(self.use_setup)
+        setup.addRow(self.manual_contrast)
         stains_layout.addLayout(setup)
         self.stain_tables = {"nuclei": NucleiStainTable(), "ld": LDStainTable()}
         self.stain_stack = QStackedWidget()
@@ -1072,6 +1190,7 @@ class SegmentationPanel(QWidget):
             voxel_size=voxel,
             name_setup=self.name_setup.text().strip() or "experiment",
             use_setup=self.use_setup.isChecked(),
+            manual_contrast=self.manual_contrast.isChecked(),
             nuclei_diameter=self.nuclei_diameter.value(),
             cell_diameter=self.cell_diameter.value(),
             trig_cellpose=method == "cellpose",
@@ -1127,6 +1246,8 @@ class SegmentationPanel(QWidget):
         worker.start()
 
     def stop(self):
+        if self._contrast_dialog is not None:
+            self._contrast_dialog.cancel()  # the run waits there: let it end
         if self._worker is not None:
             self._worker.quit()
             self.stop_button.setEnabled(False)
@@ -1141,6 +1262,8 @@ class SegmentationPanel(QWidget):
                 self.status.setText(f"Step {event.index}/{event.total}: {event.title}…")
             elif isinstance(event, pipeline.Layer):
                 self._add_layer(event)
+            elif isinstance(event, pipeline.ContrastRequest):
+                self._open_contrast(event)
             elif isinstance(event, pipeline.Finished):
                 self.progress.setValue(self.progress.maximum())
                 minutes, seconds = divmod(int(event.seconds), 60)
@@ -1150,6 +1273,40 @@ class SegmentationPanel(QWidget):
                 print(f"\nDone. Results in {event.output_dir}")
         except Exception as error:  # noqa: BLE001 - a display problem must not stop the run
             print(f"Could not show {getattr(event, 'name', event)}: {error}")
+
+    def _open_contrast(self, request):
+        """The run waits for the contrast: show the channels and the window."""
+        try:
+            for group in IMAGE_STAGES:
+                self._set_group_visible(group, False)
+            layers = []
+            for channel in request.channels:
+                options = dict(name=f"Contrast {channel['condition']} ({channel['marker']})",
+                               colormap=channel["colormap"] or "gray", blending="additive",
+                               scale=request.scale)
+                if request.translate is not None:
+                    options["translate"] = request.translate
+                layer = self.viewer.add_image(channel["data"], **options)
+                layer.contrast_limits_range = (0, 255)
+                layer.contrast_limits = (channel["cont_min"], channel["cont_max"])
+                layer.gamma = channel["gamma"]
+                layers.append(layer)
+            self._contrast_dialog = ContrastDialog(self, request, layers)
+            self._contrast_dialog.show()
+            self.status.setText("Waiting for the contrast: adjust each 'Contrast …' layer, "
+                                "then press Confirm and continue.")
+        except Exception:
+            request.cancel()  # never leave the run waiting
+            raise
+
+    def _contrast_closed(self, layers, confirmed):
+        self._contrast_dialog = None
+        for layer in layers:
+            if layer in self.viewer.layers:
+                self.viewer.layers.remove(layer)
+        if self._shown_stage:
+            self._set_group_visible(self._shown_stage, True)
+        self.status.setText("Contrast set, continuing…" if confirmed else "Stopped.")
 
     def _add_layer(self, event):
         if event.name in self.viewer.layers:
@@ -1265,7 +1422,7 @@ def _smoke_test():
                                  nuclei_diameter=4.0, cell_diameter=8.0, use_setup=False)
         _smoke_run(s, "_segmentation.xlsx")
 
-        # LIVE/DEAD on a ROI, with two processing steps skipped
+        # LIVE/DEAD on a ROI, contrast set "by hand", two processing steps skipped
         rows = [dict(condition="LIVE", marker="CALCEIN", channel=channels[1], color="green",
                      localization="cytoplasmic"),
                 dict(condition="DEAD", marker="ETHD", channel=channels[0], color="red",
@@ -1275,7 +1432,7 @@ def _smoke_test():
         s = pipeline.RunSettings(input_file=path, output_dir=os.path.join(folder, "out_ld"),
                                  stain_rows=rows, mode="ld", roi=(8, 120, 8, 120, 0, 16),
                                  voxel_size=(0.5, 0.5, 1.0), nuclei_diameter=4.0,
-                                 cell_diameter=8.0, use_setup=False,
+                                 cell_diameter=8.0, use_setup=False, manual_contrast=True,
                                  settings_version=versions[-1]["version"],
                                  skip_steps=("contrast", "equalize"))
         _smoke_run(s, "_live_dead.xlsx")
@@ -1283,7 +1440,16 @@ def _smoke_test():
 
 
 def _smoke_run(s, expected_suffix):
-    events = list(pipeline.run_pipeline(s))
+    events = []
+    for event in pipeline.run_pipeline(s):
+        if isinstance(event, pipeline.ContrastRequest):
+            # hand-set contrast: answer as the window would (a slightly wider window)
+            event.answer({c["condition"]: (max(0, c["cont_min"] - 2), c["cont_max"], 1.1)
+                          for c in event.channels})
+        events.append(event)
+    assert s.manual_contrast == any(isinstance(e, pipeline.ContrastRequest) for e in events)
+    if s.manual_contrast:
+        assert os.path.exists(os.path.join(s.output_dir, f"{s.name_setup}_setup.csv"))
     done = events[-1]
     assert isinstance(done, pipeline.Finished), done
     n_steps = sum(isinstance(e, pipeline.Step) for e in events)
@@ -1319,6 +1485,10 @@ def main():
     err.text_written.connect(panel.append_log, Qt.QueuedConnection)
     sys.stdout, sys.stderr = out, err
     viewer.window.add_dock_widget(panel, name=APP_NAME, area="right")
+    # Closing the app while a run waits for the contrast: let the run end.
+    from qtpy.QtWidgets import QApplication
+    QApplication.instance().aboutToQuit.connect(
+        lambda: panel._contrast_dialog is not None and panel._contrast_dialog._request.cancel())
     print(f"{APP_NAME} {APP_VERSION} (napari {napari.__version__}).\n"
           "Choose the analysis and an image, press Read file, check the stain table, "
           "then press Run.")
