@@ -760,9 +760,17 @@ class SegmentationPanel(QWidget):
             box.toggled.connect(self._update_steps_note)
             self.step_boxes[key] = box
             steps_layout.addWidget(box, i // 2, i % 2)
+        self.depth_correction = QCheckBox("Depth correction (signal lost with depth)")
+        self.depth_correction.setToolTip(
+            "Before Normalize: measure how the signal fades with depth (Z) and compensate it "
+            "(nuclei channel / nuclear markers, exponential model). Off in the validated "
+            "settings. Needs Normalize and a 3D image (more than 2 slices).")
+        self.depth_correction.toggled.connect(self._update_steps_note)
+        self.step_boxes["normalize"].toggled.connect(self.depth_correction.setEnabled)
+        steps_layout.addWidget(self.depth_correction, 3, 0, 1, 2)
         self.steps_note = QLabel()
         self.steps_note.setWordWrap(True)
-        steps_layout.addWidget(self.steps_note, 3, 0, 1, 2)
+        steps_layout.addWidget(self.steps_note, 4, 0, 1, 2)
         layout.addWidget(steps)
         self._update_steps_note()
 
@@ -928,10 +936,19 @@ class SegmentationPanel(QWidget):
     def _update_steps_note(self, *_):
         skipped = [pipeline.PROCESSING_STEPS[k] for k, box in self.step_boxes.items()
                    if not box.isChecked()]
+        changes = []
+        if skipped:
+            changes.append("skipped: " + ", ".join(skipped))
+        if self._depth_correction_on():
+            changes.append("depth correction on")
         self.steps_note.setText(
-            "<span style='color:#e0a030'>Skipped: " + ", ".join(skipped)
-            + ". This departs from the validated settings.</span>" if skipped else
-            "<i>All steps run (validated settings). Untick a step to skip it.</i>")
+            "<span style='color:#e0a030'>" + "; ".join(changes).capitalize()
+            + ". This departs from the validated settings.</span>" if changes else
+            "<i>All steps run, no depth correction (validated settings). "
+            "Untick a step to skip it.</i>")
+
+    def _depth_correction_on(self):
+        return self.depth_correction.isChecked() and self.step_boxes["normalize"].isChecked()
 
     # ---- paths ---------------------------------------------------------
 
@@ -1207,6 +1224,7 @@ class SegmentationPanel(QWidget):
             live_file=live_file,
             dead_file=dead_file,
             skip_steps=tuple(k for k, box in self.step_boxes.items() if not box.isChecked()),
+            custom_settings={"z_atten_correction": True} if self._depth_correction_on() else {},
             export_vtk=self.export_vtk.isChecked(),
             export_stl=self.export_stl.isChecked(),
             export_fea=self.export_fea.isChecked(),
@@ -1413,13 +1431,14 @@ def _smoke_test():
         assert len(channels) == 2, info
         assert pipeline.load_preview(path).shape == (16, 128, 128, 2)
 
-        # Nuclei segmentation, whole image
+        # Nuclei segmentation, whole image, depth correction on
         rows = nh._default_stain_rows(channels)
         rows[0].update(marker="DAPI")
         rows[2].update(marker="ACTIN", intracellular=True)
         s = pipeline.RunSettings(input_file=path, output_dir=os.path.join(folder, "out"),
                                  stain_rows=rows, voxel_size=(0.5, 0.5, 1.0),
-                                 nuclei_diameter=4.0, cell_diameter=8.0, use_setup=False)
+                                 nuclei_diameter=4.0, cell_diameter=8.0, use_setup=False,
+                                 custom_settings={"z_atten_correction": True})
         _smoke_run(s, "_segmentation.xlsx")
 
         # LIVE/DEAD on a ROI, contrast set "by hand", two processing steps skipped

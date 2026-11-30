@@ -529,7 +529,15 @@ def _processing(s, im, stain_complete_df, opt, meta, zooms, step, correct_depth,
 
     yield step()
     if not skipped("normalize"):
-        im = correct_depth(im)
+        import matplotlib.pyplot as plt
+        before = set(plt.get_fignums())
+        im = correct_depth(im)  # off unless z_atten_correction (depth correction tick box)
+        new = sorted(set(plt.get_fignums()) - before)
+        if new:  # the depth profile drawn by the correction
+            try:
+                _save_figure(plt.figure(new[-1]), s.input_file, None, "_depth_profile.png")
+            except Exception as error:  # a plot must not stop the run
+                print(f"Depth profile not saved: {error}")
         im = nh.run_normalize(im, stain_complete_df=stain_complete_df)
         yield from _channel_layers(im['Normalized image'], stain_complete_df, "NORMALIZED",
                                    scale, "NORMALIZED", translate)
