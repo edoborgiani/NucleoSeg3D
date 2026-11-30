@@ -1,0 +1,46 @@
+# NucleoSeg3D desktop app (app/, packaged with PyInstaller) -- Python 3.12.
+# Install with:
+#   uv pip install -r install/requirements-app.txt --override install/overrides.txt
+#
+# Same packages and pins as requirements.txt (see the comments there), without:
+# - the notebook environment (jupyter, ipykernel): the app has its own window;
+# - the deep-learning methods (tensorflow/csbdeep/stardist, cellpose): they
+#   would add several GB to the app. The app offers them only when they are
+#   installed (run it from source with requirements.txt to use them).
+
+# Core / visualization
+napari[all]
+PyQt6
+dask[array]==2026.7.1
+numpy==1.26.4; python_version < "3.13"
+numpy>=2.1; python_version >= "3.13"
+scipy==1.14.1; python_version < "3.14"
+scipy>=1.16.2; python_version >= "3.14"
+scikit-image
+matplotlib
+Pillow
+# The helpers print tables with IPython.display (and build_vtk_volumes imports it).
+ipython
+
+# Image I/O
+opencv-python==4.10.0.84
+aicsimageio[nd2]==4.14.0
+nd2reader
+aicspylibczi>=3.1.1; python_version < "3.14"
+fsspec>=2022.8.0
+readlif>=0.6.4
+oiffile
+lxml<5,>=4.6; python_version < "3.13"
+lxml>=5.3; python_version >= "3.13"
+
+# 3D processing / meshing
+simpleitk
+pyvista>=0.43
+meshio
+tetgen>=0.7
+meshlib>=3.0.6
+
+# Data / reporting
+pandas
+xlsxwriter
+reportlab

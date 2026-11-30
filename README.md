@@ -58,6 +58,31 @@ Segments LIVE/DEAD-stained images and calls every cell LIVE or DEAD, with the sa
 - **Quantification & export**: per-cell marker statistics (for positive cells and for all cells), spatial and size distributions, Excel reports, per-cell KDE plots and a PDF report, and 3D mesh export (VTK/STL/INP, 3D images only).
 - **Helper library** (`helpers/`): all processing, quantification, visualization and export logic lives in Python modules, so the notebook stays short and readable.
 
+## Desktop app (prototype)
+
+The v1.6.41 pipeline also runs as a desktop app: one napari window with a settings panel on the right. Each processing step appears in napari as soon as it is done, so you can watch the image go through normalization, resampling, denoising, contrast, smoothing, equalization, threshold, and then the nuclei, cell bodies, PCM, marker-positive cells and aggregates. It uses the same helpers and the same validated settings as the notebook.
+
+**Download** (no Python needed): get the archive for your system from the [Releases](../../releases) page, unzip it and start `NucleoSeg3D`. The app is not code-signed: on Windows click **More info → Run anyway**; on macOS right-click the app → **Open** the first time.
+
+**Run from source** (in an environment with `install/requirements.txt`, or the lighter `install/requirements-app.txt`):
+
+```bash
+python -m app
+```
+
+### How to use the app
+
+1. **Image**: choose the file and press **Read file**. The channels and the voxel size are read from the file (type the voxel size only where the file has none). Optionally type a region of interest (0 = full range).
+2. **Stain table**: as in the notebook (Cell 5): a channel and a marker name per condition, and tick **Intracellular** / **Membrane** for the cytoplasm stains. A table saved before under the same experiment name in the output folder is loaded.
+3. **Segmentation**: nucleus and cell diameter, and the method (watershed is the validated one).
+4. **Run**. **Stop** stops after the step in progress.
+
+The outputs go to the output folder (default `<image folder>/NucleoSeg3D_output/`): `<image>_segmentation.xlsx`, `<image>_histograms.xlsx`, the per-nucleus PDF, the marker intensity cloud PNG, the optional VTK/STL/FEA meshes, and `<image>_app_settings.json` (the settings of the run). The stain table and the contrast setup (`<experiment>_stain_dict.json`, `<experiment>_setup.csv`) are saved there too, so the next image of the same experiment reuses them.
+
+**Prototype limits** (compared with the notebook): the marker contrast is always the calibrated one (no napari contrast window); no interactive ROI; no batch mode; no inline plots (spatial and size distributions); no single-cell VTK export. The packaged app has no Cellpose / StarDist; run from source with `install/requirements.txt` to use them.
+
+**Building the app**: `.github/workflows/build-app.yml` builds it for Windows, macOS (Apple Silicon) and Linux with PyInstaller (`packaging/NucleoSeg3D.spec`), runs a smoke test (the whole pipeline on a small synthetic image), and attaches the archives to a release when a tag `v*` or `app-v*` is pushed. Locally: `python -m app --smoke-test`, then `pyinstaller packaging/NucleoSeg3D.spec --noconfirm`.
+
 ## Repository Structure
 ```
 .
@@ -66,8 +91,14 @@ Segments LIVE/DEAD-stained images and calls every cell LIVE or DEAD, with the sa
 ├── NucleoSeg3D_v1.6.3.ipynb         # Older version
 ├── NucleoSeg3D_LD_v1.2.2.ipynb      # The LIVE/DEAD notebook (current, best settings)
 ├── README.md                        # This file
+├── app/                             # Desktop app (napari window + settings panel)
+│   ├── gui.py                       # The panel, the stain table, the live layers
+│   └── pipeline.py                  # The notebook pipeline as a step-by-step generator
+├── packaging/                       # PyInstaller spec and launcher of the app
+├── .github/workflows/build-app.yml  # Builds the app and attaches it to a release
 ├── install/
 │   ├── requirements.txt             # Python dependencies
+│   ├── requirements-app.txt         # Dependencies of the packaged app (no Jupyter / deep learning)
 │   └── overrides.txt                # uv --override file (see Prerequisites)
 ├── settings/
 │   ├── optimal_settings_v1.6.41.json # Validated settings of v1.6.41 and their scores

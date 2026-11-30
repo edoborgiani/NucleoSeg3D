@@ -1,0 +1,152 @@
+# Builds the desktop app for Windows, macOS and Linux and publishes it on the
+# GitHub release.
+#
+# - Push a version tag (git tag app-v0.1.0 && git push origin app-v0.1.0): the
+#   app is built and a release for the tag is created with the three archives.
+# - Or publish a release on GitHub: the archives are attached to it.
+# - Or start it by hand (Actions -> Build app -> Run workflow): the builds are
+#   only kept as workflow artifacts, nothing is released.
+name: Build app
+
+on:
+  push:
+    tags: ["v*", "app-v*"]
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# A release created from a new tag can fire both the tag push and the release
+# event: build each version once.
+concurrency:
+  group: build-app-${{ github.event.release.tag_name || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ github.event.release.tag_name || (github.ref_type == 'tag' && github.ref_name) || '' }}
+
+jobs:
+  build:
+    name: ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            label: Windows
+          - os: macos-latest
+            label: macOS-AppleSilicon
+          - os: ubuntu-22.04
+            label: Linux
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Qt system libraries (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libegl1 libgl1 libxkbcommon-x11-0 libxcb-cursor0 \
+            libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 \
+            libxcb-shape0 libxcb-xinerama0 libxcb-xfixes0 libdbus-1-3 libfontconfig1 \
+            libxrender1 libxext6
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip uv
+          uv pip install --system -r install/requirements-app.txt --override install/overrides.txt pyinstaller
+
+      - name: Smoke test from source
+        run: python -m app --smoke-test
+
+      - name: Version
+        shell: bash
+        run: |
+          if [ -n "$TAG" ]; then
+            echo "APP_VERSION=$TAG" >> "$GITHUB_ENV"
+          else
+            echo "APP_VERSION=dev-${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build
+        run: pyinstaller packaging/NucleoSeg3D.spec --noconfirm
+
+      - name: Smoke test of the packaged app
+        shell: bash
+        run: |
+          case "${{ runner.os }}" in
+            Windows) EXE=dist/NucleoSeg3D/NucleoSeg3D.exe ;;
+            macOS)   EXE=dist/NucleoSeg3D.app/Contents/MacOS/NucleoSeg3D ;;
+            Linux)   EXE=dist/NucleoSeg3D/NucleoSeg3D ;;
+          esac
+          status=0
+          "$EXE" --smoke-test || status=$?
+          cat smoke_test.log || true
+          rm -f smoke_test.log
+          exit $status
+
+      - name: Package
+        shell: bash
+        run: |
+          ARCHIVE="NucleoSeg3D-${APP_VERSION}-${{ matrix.label }}"
+          cd dist
+          case "${{ runner.os }}" in
+            Windows) 7z a -tzip "../${ARCHIVE}.zip" NucleoSeg3D > /dev/null; EXT=zip ;;
+            macOS)   ditto -c -k --keepParent NucleoSeg3D.app "../${ARCHIVE}.zip"; EXT=zip ;;
+            Linux)   tar -czf "../${ARCHIVE}.tar.gz" NucleoSeg3D; EXT=tar.gz ;;
+          esac
+          echo "ARCHIVE_FILE=${ARCHIVE}.${EXT}" >> "$GITHUB_ENV"
+          ls -lh "../${ARCHIVE}.${EXT}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARCHIVE_FILE }}
+          path: ${{ env.ARCHIVE_FILE }}
+          retention-days: 14
+
+  release:
+    name: Publish release
+    needs: build
+    if: github.event_name == 'release' || github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: archives
+          merge-multiple: true
+
+      - name: Create or update the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          ls -lh archives
+          if ! gh release view "$TAG" > /dev/null 2>&1; then
+            gh release create "$TAG" --title "NucleoSeg3D $TAG" --generate-notes --prerelease --notes "$(cat <<EOF
+          ## Desktop app (prototype)
+
+          Download the file for your system below (under **Assets**), unzip it and start the app.
+          No Python installation is needed. See the
+          [README](https://github.com/${GH_REPO}/blob/${TAG}/README.md#desktop-app-prototype)
+          for instructions.
+
+          | System | File |
+          |---|---|
+          | Windows | \`NucleoSeg3D-${TAG}-Windows.zip\` |
+          | macOS (Apple Silicon) | \`NucleoSeg3D-${TAG}-macOS-AppleSilicon.zip\` |
+          | Linux | \`NucleoSeg3D-${TAG}-Linux.tar.gz\` |
+
+          The app is not code-signed: on Windows click **More info → Run anyway**;
+          on macOS right-click the app → **Open** the first time.
+          EOF
+          )"
+          fi
+          gh release upload "$TAG" archives/* --clobber

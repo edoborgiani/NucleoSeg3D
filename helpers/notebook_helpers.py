@@ -130,6 +130,9 @@ __all__ = [
     "edit_stain_dict",
     "StainDictEditor",
     "StainTableNotConfirmed",
+    "load_saved_stain_rows",
+    "validate_stain_rows",
+    "stain_rows_result",
     "run_batch_folder",
     # Splitting improvements (LD v1.2.1, nuclei v1.6.3)
     "apply_split_gamma",
@@ -11642,6 +11645,96 @@ def _default_stain_rows(channels):
     return rows
 
 
+# The stain-table logic shared by the notebook editor (ipywidgets,
+# `StainDictEditor`) and the desktop app (Qt, app/gui.py). A row is
+# ``dict(condition, marker, channel, color, intracellular, membrane)``;
+# 'channel' is a channel name of the file or 'no' (condition not used).
+
+def load_saved_stain_rows(save_path, channels):
+    """Rows of a saved stain table (``<name_setup>_stain_dict.json``), or
+    ``(None, [])`` if there is none. NUCLEI and CYTOPLASM always come first;
+    a saved channel missing from *channels* is set to 'no' and noted.
+
+    Returns ``(rows, notes)``."""
+    if not save_path or not os.path.exists(save_path):
+        return None, []
+    try:
+        with open(save_path, encoding="utf-8") as f:
+            rows = json.load(f)["rows"]
+    except Exception as exc:
+        print(f"[stain table] Could not read {save_path} ({exc}); starting from a new table.")
+        return None, []
+    channels = [str(c) for c in (channels or [])]
+    saved = {r.get("condition"): r for r in rows}
+    defaults = {r["condition"]: r for r in _default_stain_rows(channels)}
+    rows = ([dict(saved.get(c, defaults[c])) for c in _STAIN_FIXED_CONDITIONS]
+            + [dict(r) for r in rows if r.get("condition") not in _STAIN_FIXED_CONDITIONS])
+    notes = []
+    for row in rows:
+        channel = row.get("channel", _STAIN_NO_CHANNEL)
+        if channel != _STAIN_NO_CHANNEL and channel not in channels:
+            notes.append(f"{row.get('condition')}: saved channel '{channel}' is not in "
+                         f"this file -- set to 'no'.")
+            row["channel"] = _STAIN_NO_CHANNEL
+    print(f"Stain table loaded from {save_path}"
+          + ("" if not notes else " (needs review, see below)."))
+    return rows, notes
+
+
+def validate_stain_rows(rows, channels, notes=()):
+    """Check a stain table. Returns ``(errors, notes)``: the table can be
+    used only without errors; the notes are for information."""
+    errors, notes = [], list(notes)
+    names = [r["condition"] for r in rows]
+    if "" in names:
+        errors.append("Every stain needs a condition name.")
+    dup_names = sorted({n for n in names if n and names.count(n) > 1})
+    if dup_names:
+        errors.append(f"Condition name used more than once: {dup_names}")
+    used = [r for r in rows if r["channel"] != _STAIN_NO_CHANNEL]
+    if not used:
+        errors.append("Assign a channel to at least one condition.")
+    for r in used:
+        if not r["marker"]:
+            errors.append(f"{r['condition'] or '(unnamed)'}: type a marker name.")
+    used_channels = [r["channel"] for r in used]
+    dup_channels = sorted({c for c in used_channels if used_channels.count(c) > 1})
+    if dup_channels:
+        errors.append(f"Channel assigned to more than one condition: {dup_channels}")
+    markers = [r["marker"].upper() for r in used if r["marker"]]
+    dup_markers = sorted({m for m in markers if markers.count(m) > 1})
+    if dup_markers:
+        errors.append(f"Marker name used more than once: {dup_markers}")
+
+    by_name = {r["condition"]: r for r in rows}
+    if by_name.get("NUCLEI", {}).get("channel", _STAIN_NO_CHANNEL) == _STAIN_NO_CHANNEL:
+        notes.append("No NUCLEI channel: cells are segmented from the union "
+                     "of all channels.")
+    if (by_name.get("CYTOPLASM", {}).get("channel", _STAIN_NO_CHANNEL) != _STAIN_NO_CHANNEL
+            and any(r["intracellular"] or r["membrane"] for r in used)):
+        notes.append("A CYTOPLASM channel is set: from v1.6.2 the ticked markers "
+                     "are added to it to build the cytoplasm (before v1.6.2 "
+                     "only the CYTOPLASM channel is used).")
+    unused = [c for c in channels if c not in used_channels]
+    if unused:
+        notes.append(f"Channel(s) not used (dropped from the analysis): {unused}")
+    return errors, notes
+
+
+def stain_rows_result(rows):
+    """``(stain_dict, cyto_markers, membrane_markers)`` of a stain table.
+
+    - ``stain_dict``: ``{condition: [marker, channel, color]}`` for every used condition;
+    - ``cyto_markers``: markers ticked as intracellular or membrane (upper case);
+    - ``membrane_markers``: markers ticked as membrane (a subset of ``cyto_markers``).
+    """
+    used = [r for r in rows if r["channel"] != _STAIN_NO_CHANNEL]
+    stain_dict = {r["condition"]: [r["marker"], r["channel"], r["color"]] for r in used}
+    cyto_markers = [r["marker"].upper() for r in used if r["intracellular"] or r["membrane"]]
+    membrane_markers = [r["marker"].upper() for r in used if r["membrane"]]
+    return stain_dict, cyto_markers, membrane_markers
+
+
 class StainDictEditor:
     """Interactive table (ipywidgets) that builds ``stain_dict`` and
     ``cyto_markers`` from the channels found in the file.
@@ -11710,29 +11803,8 @@ class StainDictEditor:
 
     # -- saved table --------------------------------------------------------
     def _load_saved(self):
-        if not self.save_path or not os.path.exists(self.save_path):
-            return None
-        try:
-            with open(self.save_path, encoding="utf-8") as f:
-                rows = json.load(f)["rows"]
-        except Exception as exc:
-            print(f"[StainDictEditor] Could not read {self.save_path} ({exc}); "
-                  f"starting from a new table.")
-            return None
-        # NUCLEI and CYTOPLASM always come first, even if missing from the file.
-        saved = {r.get("condition"): r for r in rows}
-        defaults = {r["condition"]: r for r in _default_stain_rows(self.channels)}
-        rows = ([dict(saved.get(c, defaults[c])) for c in _STAIN_FIXED_CONDITIONS]
-                + [dict(r) for r in rows if r.get("condition") not in _STAIN_FIXED_CONDITIONS])
-        for row in rows:
-            channel = row.get("channel", _STAIN_NO_CHANNEL)
-            if channel != _STAIN_NO_CHANNEL and channel not in self.channels:
-                self._load_notes.append(
-                    f"{row.get('condition')}: saved channel '{channel}' is not in "
-                    f"this file -- set to 'no'.")
-                row["channel"] = _STAIN_NO_CHANNEL
-        print(f"Stain table loaded from {self.save_path}"
-              + ("" if not self._load_notes else " (needs review, see below)."))
+        rows, notes = load_saved_stain_rows(self.save_path, self.channels)
+        self._load_notes.extend(notes)
         return rows
 
     # -- rows ---------------------------------------------------------------
@@ -11817,42 +11889,7 @@ class StainDictEditor:
 
     # -- validation / status ------------------------------------------------
     def _validate(self):
-        rows = self._values()
-        errors, notes = [], list(self._load_notes)
-        names = [r["condition"] for r in rows]
-        if "" in names:
-            errors.append("Every stain needs a condition name.")
-        dup_names = sorted({n for n in names if n and names.count(n) > 1})
-        if dup_names:
-            errors.append(f"Condition name used more than once: {dup_names}")
-        used = [r for r in rows if r["channel"] != _STAIN_NO_CHANNEL]
-        if not used:
-            errors.append("Assign a channel to at least one condition.")
-        for r in used:
-            if not r["marker"]:
-                errors.append(f"{r['condition'] or '(unnamed)'}: type a marker name.")
-        used_channels = [r["channel"] for r in used]
-        dup_channels = sorted({c for c in used_channels if used_channels.count(c) > 1})
-        if dup_channels:
-            errors.append(f"Channel assigned to more than one condition: {dup_channels}")
-        markers = [r["marker"].upper() for r in used if r["marker"]]
-        dup_markers = sorted({m for m in markers if markers.count(m) > 1})
-        if dup_markers:
-            errors.append(f"Marker name used more than once: {dup_markers}")
-
-        by_name = {r["condition"]: r for r in rows}
-        if by_name["NUCLEI"]["channel"] == _STAIN_NO_CHANNEL:
-            notes.append("No NUCLEI channel: cells are segmented from the union "
-                         "of all channels.")
-        if (by_name["CYTOPLASM"]["channel"] != _STAIN_NO_CHANNEL
-                and any(r["intracellular"] or r["membrane"] for r in used)):
-            notes.append("A CYTOPLASM channel is set: from v1.6.2 the ticked markers "
-                         "are added to it to build the cytoplasm (before v1.6.2 "
-                         "only the CYTOPLASM channel is used).")
-        unused = [c for c in self.channels if c not in used_channels]
-        if unused:
-            notes.append(f"Channel(s) not used (dropped from the analysis): {unused}")
-        return errors, notes
+        return validate_stain_rows(self._values(), self.channels, self._load_notes)
 
     def _on_change(self, _change=None):
         self._confirmed = False
@@ -11897,24 +11934,20 @@ class StainDictEditor:
     @property
     def stain_dict(self):
         """``{condition: [marker, channel, color]}`` for every used condition."""
-        return {r["condition"]: [r["marker"], r["channel"], r["color"]]
-                for r in self._values() if r["channel"] != _STAIN_NO_CHANNEL}
+        return stain_rows_result(self._values())[0]
 
     @property
     def cyto_markers(self):
         """Marker names that make up the cytoplasm: ticked as intracellular or
         as membrane (upper case, as in stain_df)."""
-        return [r["marker"].upper() for r in self._values()
-                if r["channel"] != _STAIN_NO_CHANNEL
-                and (r["intracellular"] or r["membrane"])]
+        return stain_rows_result(self._values())[1]
 
     @property
     def membrane_markers(self):
         """Marker names ticked as membrane (a subset of ``cyto_markers``):
         their rings are filled to get the cytoplasm, and the membrane marks
         the border between touching cells."""
-        return [r["marker"].upper() for r in self._values()
-                if r["channel"] != _STAIN_NO_CHANNEL and r["membrane"]]
+        return stain_rows_result(self._values())[2]
 
     def result(self):
         """Return ``(stain_dict, cyto_markers)``; raise StainTableNotConfirmed
