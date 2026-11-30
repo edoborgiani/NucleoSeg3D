@@ -71,7 +71,7 @@ from qtpy.QtWidgets import (  # noqa: E402
     QWidget,
 )
 
-from app import pipeline  # noqa: E402
+from app import pipeline, updates  # noqa: E402
 from helpers import notebook_helpers as nh  # noqa: E402
 
 APP_NAME = "NucleoSeg3D"
@@ -608,6 +608,16 @@ class SegmentationPanel(QWidget):
         content = QWidget()
         layout = QVBoxLayout(content)
 
+        # New version of the app (shown by show_update)
+        self.update_notice = QLabel()
+        self.update_notice.setWordWrap(True)
+        self.update_notice.setOpenExternalLinks(True)
+        self.update_notice.setTextFormat(Qt.RichText)
+        self.update_notice.setStyleSheet(
+            "QLabel { border: 1px solid #e0a030; border-radius: 4px; padding: 6px; }")
+        self.update_notice.setVisible(False)
+        layout.addWidget(self.update_notice)
+
         # 1. Analysis
         analysis = QGroupBox("1. Analysis")
         form = QFormLayout(analysis)
@@ -626,12 +636,27 @@ class SegmentationPanel(QWidget):
         self.mode_description.setWordWrap(True)
         self.settings_version = QComboBox()
         self.settings_version.setToolTip(
-            "Validated segmentation settings (settings/optimal_settings_v<version>.json). "
-            "'best' = the highest nuclei mean F1 on the manual ground truths.")
+            "Validated segmentation settings (optimal_settings_v<version>.json): the app's own "
+            "and the ones added to the settings folder. ★ = the highest nuclei mean F1 on the "
+            "manual ground truths.")
+        reload_settings = QToolButton()
+        reload_settings.setText("↻")
+        reload_settings.setToolTip("Look for new settings files in the settings folder.")
+        reload_settings.clicked.connect(self._fill_settings_versions)
+        open_folder = QToolButton()
+        open_folder.setText("Folder")
+        open_folder.setToolTip(
+            "Open the settings folder: a settings file (optimal_settings_v<version>.json) "
+            f"copied there is listed here without updating the app.\n{pipeline.user_settings_dir()}")
+        open_folder.clicked.connect(self._open_settings_folder)
+        settings_row = QHBoxLayout()
+        settings_row.addWidget(self.settings_version, 1)
+        settings_row.addWidget(reload_settings)
+        settings_row.addWidget(open_folder)
         self._fill_settings_versions()
         form.addRow(mode_row)
         form.addRow(self.mode_description)
-        form.addRow("Settings", self.settings_version)
+        form.addRow("Settings", settings_row)
         layout.addWidget(analysis)
 
         # 2. Image
@@ -873,20 +898,61 @@ class SegmentationPanel(QWidget):
         self.setMinimumWidth(480)
 
     def _fill_settings_versions(self):
+        previous = self.settings_version.currentData()
         try:
             versions = pipeline.settings_versions()
         except Exception as error:  # noqa: BLE001 - the run still works with 'best'
             print(f"Could not list the settings files: {error}")
             versions = []
+        self.settings_version.clear()
         if not versions:
-            self.settings_version.addItem("best", "best")
+            self.settings_version.addItem("best", {"version": "best", "path": None})
             return
         for v in versions:
             label = (f"v{v['version']}" + ("  ★ best" if v["best"] else "")
                      + f"  (mean F1 {v['mean_f1']:.2f}, F1@0.5 {v['f1_50']:.2f}, "
-                       f"{v['n_ground_truths']} ground truths)")
-            self.settings_version.addItem(label, v["version"])
-        self.settings_version.setCurrentIndex(0)  # the best one is listed first
+                       f"{v['n_ground_truths']} ground truths)"
+                     + ("  [added]" if v["source"] == "added" else ""))
+            self.settings_version.addItem(label, v)
+        # The best one is listed first and chosen; a version picked by hand
+        # (not the best) stays chosen when the list is reloaded.
+        index = 0
+        if previous and not previous.get("best"):
+            index = next((i for i, v in enumerate(versions)
+                          if v["version"] == previous.get("version")), 0)
+        self.settings_version.setCurrentIndex(index)
+
+    def _open_settings_folder(self):
+        from qtpy.QtCore import QUrl
+        from qtpy.QtGui import QDesktopServices
+
+        folder = pipeline.user_settings_dir()
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            self._on_error(UserError(f"Could not create the settings folder {folder}: {error}"))
+            return
+        print(f"Settings folder: {folder} (copy optimal_settings_v<version>.json files here, "
+              "then press ↻).")
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+
+    def show_update(self, result):
+        """Result of `app.updates.check_for_update` (main thread)."""
+        if not result:
+            return
+        if result["kind"] == "code":
+            self.update_notice.setText(
+                f"<b>A new version of the app is available ({result['tag']}).</b> "
+                f"<a href='{result['url']}'>Download it</a> and replace this one.")
+            self.update_notice.setVisible(True)
+            print(f"New app version {result['tag']}: {result['url']}")
+        if result["settings_files"]:
+            print("New / updated settings files on GitHub (" + result["tag"] + "): "
+                  + ", ".join(result["settings_files"])
+                  + f". To use them without updating the app, download them into "
+                    f"{pipeline.user_settings_dir()} and press ↻ next to Settings:")
+            for name, url in result["settings_files"].items():
+                print(f"  {name}: {url}")
 
     def append_log(self, text):
         self.log.moveCursor(QTextCursor.End)
@@ -1202,7 +1268,8 @@ class SegmentationPanel(QWidget):
             output_dir=self._output_dir(),
             stain_rows=self.stain_table.rows(),
             mode=self.mode(),
-            settings_version=self.settings_version.currentData() or "best",
+            settings_version=(self.settings_version.currentData() or {}).get("version", "best"),
+            settings_path=(self.settings_version.currentData() or {}).get("path"),
             roi=roi,
             voxel_size=voxel,
             name_setup=self.name_setup.text().strip() or "experiment",
@@ -1402,10 +1469,33 @@ def _smoke_test():
                    "meshlib.mrmeshpy", "SimpleITK", "xlsxwriter", "reportlab.platypus", "cv2"):
         __import__(module)
 
+    # Update check: which changes need a new app
+    assert updates.classify_changes(["helpers/notebook_helpers.py", "settings/a.json"])[0] == "code"
+    assert updates.classify_changes(["settings/optimal_settings_v9.json", "README.md"]) == \
+        ("settings", ["settings/optimal_settings_v9.json"])
+    assert updates.classify_changes(["README.md", "NucleoSeg3D_v1.6.41.ipynb"])[0] is None
+    print(f"Build info: {updates.build_info()}")
+
+    import json
+    import tempfile
+
+    user_folder = tempfile.mkdtemp()
+    os.environ["NUCLEOSEG3D_SETTINGS_DIR"] = user_folder
+    bundled = pipeline.settings_versions()
+    assert bundled and bundled[0]["best"], bundled
+    # A settings file added to the settings folder (here: a copy of the best one,
+    # under a test version with a lower score) is listed, not as the best.
+    record = json.loads(open(bundled[0]["path"], encoding="utf-8").read())
+    record["version"] = "0.0.1"
+    record.setdefault("validation", {})["all"] = {"mean_f1": 0.01, "f1_50": 0.01}
+    with open(os.path.join(user_folder, "optimal_settings_v0.0.1.json"), "w",
+              encoding="utf-8") as f:
+        json.dump(record, f)
     versions = pipeline.settings_versions()
-    assert versions and versions[0]["best"], versions
+    added = [v for v in versions if v["source"] == "added"]
+    assert len(added) == 1 and not added[0]["best"] and versions[-1] is added[0], versions
     print("Settings: " + ", ".join(f"v{v['version']}{' (best)' if v['best'] else ''}"
-                                   for v in versions))
+                                   f" [{v['source']}]" for v in versions))
 
     # Two channels: nuclei (bright spheres) and a cytoplasm stain around them.
     rng = np.random.default_rng(0)
@@ -1452,7 +1542,8 @@ def _smoke_test():
                                  stain_rows=rows, mode="ld", roi=(8, 120, 8, 120, 0, 16),
                                  voxel_size=(0.5, 0.5, 1.0), nuclei_diameter=4.0,
                                  cell_diameter=8.0, use_setup=False, manual_contrast=True,
-                                 settings_version=versions[-1]["version"],
+                                 settings_version=versions[-1]["version"],  # the added file
+                                 settings_path=versions[-1]["path"],
                                  skip_steps=("contrast", "equalize"))
         _smoke_run(s, "_live_dead.xlsx")
     print(f"{APP_NAME} {APP_VERSION} smoke test OK (napari {napari.__version__}).")
@@ -1508,9 +1599,17 @@ def main():
     from qtpy.QtWidgets import QApplication
     QApplication.instance().aboutToQuit.connect(
         lambda: panel._contrast_dialog is not None and panel._contrast_dialog._request.cancel())
-    print(f"{APP_NAME} {APP_VERSION} (napari {napari.__version__}).\n"
+    build = updates.build_info()
+    print(f"{APP_NAME} {APP_VERSION}"
+          + (f" (app {build.get('version')}, {build['commit'][:7]})" if build else " (from source)")
+          + f", napari {napari.__version__}.\n"
           "Choose the analysis and an image, press Read file, check the stain table, "
           "then press Run.")
+    if build:  # packaged app: is there a newer release? (in the background)
+        worker = create_worker(updates.check_for_update, build, _start_thread=False)
+        worker.returned.connect(panel.show_update)
+        worker.start()
+        panel._update_worker = worker  # keep a reference while it runs
     napari.run()
 
 

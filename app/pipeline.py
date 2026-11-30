@@ -123,6 +123,7 @@ class RunSettings:
     stain_rows: list                       # the stain table of the mode
     mode: str = "nuclei"                   # "nuclei" or "ld"
     settings_version: str = "best"         # validated settings file ("best" or e.g. "1.6.41")
+    settings_path: str | None = None       # the settings file itself (overrides settings_version)
     roi: tuple = (0, 0, 0, 0, 0, 0)        # [x0, x1, y0, y1, z0, z1]; 0 = full range
     voxel_size: tuple = (None, None, None)  # (X, Y, Z) um, used only where the file has none
     name_setup: str = "experiment"
@@ -219,25 +220,56 @@ def stain_table_file(name_setup, mode):
 # Validated settings files
 # --------------------------------------------------------------------------
 
-def settings_versions():
-    """The validated settings files in ``settings/``, best first.
+def user_settings_dir():
+    """Folder for settings files added without updating the app:
+    ``NUCLEOSEG3D_SETTINGS_DIR`` if set, else ``<home>/NucleoSeg3D/settings``."""
+    from pathlib import Path
 
-    Returns a list of dicts: ``version``, ``mean_f1``, ``f1_50``,
-    ``n_ground_truths`` and ``best`` (the version ``'best'`` resolves to:
-    highest nuclei mean F1 on the manual ground truths)."""
+    folder = os.environ.get("NUCLEOSEG3D_SETTINGS_DIR")
+    return Path(folder) if folder else Path.home() / "NucleoSeg3D" / "settings"
+
+
+def _version_key(version):
+    import re
+    return [int(p) for p in re.findall(r"\d+", str(version))] or [0]
+
+
+def settings_versions():
+    """The validated settings files, best first: the ones of the app
+    (``settings/``) and the ones added to `user_settings_dir` (a file there
+    replaces a bundled file of the same version).
+
+    Returns a list of dicts: ``version``, ``path``, ``source`` ('app' or
+    'added'), ``mean_f1``, ``f1_50``, ``n_ground_truths`` and ``best`` (the
+    highest nuclei mean F1 on the manual ground truths, then F1@0.5, then the
+    number of ground truths, as ``helpers.optimal_settings.best_version``)."""
     from helpers import optimal_settings as osx
 
-    present = [v for v in osx.VERSIONS
-               if (osx.SETTINGS_DIR / f"optimal_settings_v{v}.json").exists()]
-    if not present:
-        return []
-    best = osx.best_version()
-    out = []
-    for v in present:
-        mean_f1, f1_50, n_gt = osx._validation_score(v)
-        out.append(dict(version=v, mean_f1=mean_f1, f1_50=f1_50, n_ground_truths=n_gt,
-                        best=v == best))
-    out.sort(key=lambda d: (not d["best"], [-int(p) for p in d["version"].split(".")]))
+    found = {}
+    for source, folder in (("app", osx.SETTINGS_DIR), ("added", user_settings_dir())):
+        if not folder.is_dir():
+            continue
+        for path in sorted(folder.glob("optimal_settings_v*.json")):
+            try:
+                record = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(record.get("settings"), dict):
+                    raise ValueError("no 'settings' block")
+            except Exception as error:  # noqa: BLE001 - skip a broken file, say why
+                print(f"Settings file skipped ({path}): {error}")
+                continue
+            version = str(record.get("version")
+                          or path.stem.removeprefix("optimal_settings_v"))
+            v = (record.get("validation") or {}).get("all") or {}
+            found[version] = dict(version=version, path=str(path), source=source,
+                                  mean_f1=float(v.get("mean_f1") or 0.0),
+                                  f1_50=float(v.get("f1_50") or 0.0),
+                                  n_ground_truths=len(record.get("ground_truths") or []),
+                                  best=False)
+    out = list(found.values())
+    if out:
+        best = max(out, key=lambda d: (d["mean_f1"], d["f1_50"], d["n_ground_truths"]))
+        best["best"] = True
+    out.sort(key=lambda d: (not d["best"], [-p for p in _version_key(d["version"])]))
     return out
 
 
@@ -608,7 +640,8 @@ def _run_nuclei(s, input_file, output_dir):
 
     # ---- Cells 4-7: settings, image, stain table ---------------------------
     yield step()
-    opt = osx.load_optimal_settings(s.custom_settings, version=s.settings_version)
+    opt = osx.load_optimal_settings(s.custom_settings, version=s.settings_version,
+                                    path=s.settings_path)
     trig_stardist = resolve_stardist_flag(s.trig_stardist)
     d = _load(s, input_file, opt, stain_dict)
     im, stain_df, translate, is_2d = d["im"], d["stain_df"], d["translate"], d["is_2d"]
@@ -865,7 +898,8 @@ def _run_ld(s, input_file, output_dir):
 
     # ---- Cells 4-7: settings, image, stain table ---------------------------
     yield step()
-    opt = osld.load_ld_settings(s.custom_settings, version=s.settings_version)
+    opt = osld.load_ld_settings(s.custom_settings, version=s.settings_version,
+                                path=s.settings_path)
     trig_stardist = resolve_stardist_flag(s.trig_stardist)
     d = _load(s, input_file, opt, stain_dict)
     im, stain_df, translate, is_2d = d["im"], d["stain_df"], d["translate"], d["is_2d"]

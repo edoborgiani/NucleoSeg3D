@@ -10,6 +10,7 @@ __pycache__/
 # Desktop app build (PyInstaller)
 build/
 dist/
+app/_build_info.json
 
 # Claude Code session files
 .claude/

@@ -76,6 +76,15 @@ jobs:
             echo "APP_VERSION=dev-${GITHUB_SHA::7}" >> "$GITHUB_ENV"
           fi
 
+      # The repository and commit of this build: the app compares them with
+      # the newest release to tell whether a new version is out (app/updates.py).
+      - name: Build info
+        shell: bash
+        run: |
+          printf '{"repository": "%s", "commit": "%s", "version": "%s"}\n' \
+            "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$APP_VERSION" > app/_build_info.json
+          cat app/_build_info.json
+
       - name: Build
         run: pyinstaller packaging/NucleoSeg3D.spec --noconfirm
 

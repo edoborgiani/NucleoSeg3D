@@ -58,6 +58,8 @@ The outputs go to the output folder (default `<image folder>/NucleoSeg3D_output/
 
 **Prototype limits** (compared with the notebooks): a hand-set NUCLEI (nuclear marker) contrast is kept as set, while the notebooks always replace it with the validated calibrated one; no batch mode; the plots are saved as PNG, not shown; no single-cell VTK export. The packaged app has no Cellpose / StarDist; run from source with `install/requirements.txt` to use them.
 
+**Updates.** The downloaded app contains the code and settings of its build. New code needs a new download: when a newer release changes the app's code (`app/`, `helpers/`, `packaging/`, the app requirements), the app says so at start-up with a link to the release. New **settings files** don't: copy `optimal_settings_v<version>.json` into the settings folder (`<home>/NucleoSeg3D/settings`; **Folder** next to Settings opens it) and press **↻**. The file is listed with its scores, and marked ★ if it scores best. When a release only adds settings files, the app names them in the log instead of asking for a new download. Run from source, every change is used after `git pull`.
+
 **Building the app**: `.github/workflows/build-app.yml` builds it for Windows, macOS (Apple Silicon) and Linux with PyInstaller (`packaging/NucleoSeg3D.spec`), runs a smoke test (both pipelines on a small synthetic image), and attaches the archives to a release when a tag `v*` or `app-v*` is pushed. Locally: `python -m app --smoke-test`, then `pyinstaller packaging/NucleoSeg3D.spec --noconfirm`.
 
 ## Repository Structure

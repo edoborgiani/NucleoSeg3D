@@ -66,9 +66,16 @@ for entry_point in entry_points():
 # them from <bundle>/settings/.
 datas += [(os.path.join(ROOT, "settings", "*.json"), "settings")]
 
+# The repository and commit of the build (written by the build workflow), for
+# the update check of app/updates.py. A local build without it is not checked.
+build_info = os.path.join(ROOT, "app", "_build_info.json")
+if os.path.exists(build_info):
+    datas += [(build_info, "app")]
+
 hiddenimports += [
     "app.gui",
     "app.pipeline",
+    "app.updates",
     "helpers.notebook_helpers",
     "helpers.notebook_setup_helpers",
     "helpers.optimal_settings",

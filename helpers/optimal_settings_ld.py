@@ -47,10 +47,11 @@ from helpers.optimal_settings import (  # noqa: F401  (re-exported for the noteb
 LD_OVERRIDES = {"nuclei_rescue_contrast": 0.0}
 
 
-def load_ld_settings(custom_settings=None, verbose=True, version="best"):
+def load_ld_settings(custom_settings=None, verbose=True, version="best", path=None):
     """The validated settings of ``version`` (``'best'`` = the best-scoring
     settings file, or e.g. ``'1.6.4'``) with the LIVE/DEAD changes of
-    ``LD_OVERRIDES``, then ``custom_settings`` on top.
+    ``LD_OVERRIDES``, then ``custom_settings`` on top. ``path`` (a settings
+    file, e.g. one outside the repository) overrides ``version``.
 
     A ``scale_factor`` given in ``custom_settings`` is used as given
     (``opt['scale_factor_fixed']``): the adaptation to the image (Cell 8,
@@ -58,7 +59,8 @@ def load_ld_settings(custom_settings=None, verbose=True, version="best"):
     resolution. Without it the resolution is adapted as before, so that a
     nucleus spans 12-19 voxels."""
     custom = dict(custom_settings or {})
-    opt = load_optimal_settings({**LD_OVERRIDES, **custom}, verbose=verbose, version=version)
+    opt = load_optimal_settings({**LD_OVERRIDES, **custom}, verbose=verbose, version=version,
+                                path=path)
     # only what the user set is kept by the histogram rules (not LD_OVERRIDES)
     opt["_custom_keys"] = sorted(custom)
     opt["scale_factor_fixed"] = "scale_factor" in custom
