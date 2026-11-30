@@ -2,7 +2,7 @@
 
 **NucleoSeg3D** is a Jupyter-notebook pipeline for the segmentation and quantification of nuclei, cells and fluorescent markers in 3D (and 2D) microscopy images, built on the Napari ecosystem. It targets researchers in bioimage analysis who need a robust, reproducible workflow for volumetric fluorescence data.
 
-Current version: **v1.6.41** (`NucleoSeg3D_v1.6.41.ipynb`). The previous version, **v1.6.4** (`NucleoSeg3D_v1.6.4.ipynb`), is kept with its own validated settings. The LIVE/DEAD notebook is **v1.2.2** (`NucleoSeg3D_LD_v1.2.2.ipynb`).
+Current version: **v1.6.41** (`NucleoSeg3D_v1.6.41.ipynb`). The LIVE/DEAD notebook is **v1.2.2** (`NucleoSeg3D_LD_v1.2.2.ipynb`). Older notebooks (v1.6.4, v1.6.3) are kept with their own settings.
 
 ### What's new in v1.6.41
 - **Re-validated settings**: re-tuned on six manually annotated images, each scored as a new image (nuclei mean F1 0.56, F1@0.5 0.77, against 0.43 / 0.69 for the previous tuning round, which had no histogram rule). They are read from `settings/optimal_settings_v1.6.41.json`. See [Validation](#validation).
@@ -12,48 +12,24 @@ Current version: **v1.6.41** (`NucleoSeg3D_v1.6.41.ipynb`). The previous version
 - **Cell bodies with their own settings** (Cell 18): the cytoplasm / membrane stains get their own threshold, and every cell is completed by the dim rim of its body (`cyto_grow_um`). These settings (`cyto_*`) were tuned against Cellpose cell bodies of the annotated nuclei.
 - Batch mode applies all of the above to every image.
 
-### In all notebooks (v1.6.4, v1.6.41 and LIVE/DEAD v1.2.2)
-- **Calibrated contrast by default**: `calibrated_contrast = True` (Cell 3) sets the contrast of the marker channels from each channel's histogram with the calibrated rule, without a napari window. Set it to `False` to set contrast and gamma yourself in napari (Cell 8). It replaces the former `automatic_contrast` setting.
-- **Settings files in `settings/`**: the validated settings (`optimal_settings_v<version>.json`) moved from `helpers/` to their own folder.
-- **Best settings by default**: `load_optimal_settings(custom_settings, version="best")` (and `load_ld_settings` in LIVE/DEAD) loads the settings file that scores best on the manual ground truths: highest nuclei mean F1, then F1@0.5 (now v1.6.41). A new settings file added to `settings/` (and to `VERSIONS` in `helpers/optimal_settings.py`) is picked up automatically when it scores higher. A version can still be named, e.g. `version="1.6.4"`; the v1.6.4 notebook does so, to keep its results. The version used is printed and written to the histogram Excel file.
-- **Optional processing steps**: Cells 9–14 (normalization, resampling, denoising, contrast, smoothing, equalization) can each be skipped. A skipped cell passes its input on unchanged and the next cell works on the last image computed. Skipping all of them thresholds the original image of Cell 8 (only rescaled to 0–255). Cell 15 lists the skipped steps, and they are written to the parameters sheet of the histogram Excel file. Without resampling (Cell 10) the image keeps its original voxel size. To change which steps run, re-run from Cell 8. Skipping any step departs from the validated settings.
-- **Processing viewer**: the napari viewer of the processing steps shows the original image and only the steps that were run. The last of them, the image that was thresholded, starts visible.
-- **Faster with many cells**: the per-cell steps of the segmentation (seeding, re-split of merged clusters, roundness filter, Z split and merge) and of the quantification now work in each cell's bounding box instead of the whole image. The results are the same. Before, these steps grew with cells × voxels, which made images with many cells (typical in LIVE/DEAD) slow, especially at a fine resolution. `helpers/check_speedups.py` compares the old and new code on a synthetic image (see [Usage](#usage)).
-
-### What came in v1.6.4
-- **Validated segmentation settings**: every nuclei-segmentation setting (smoothing, threshold, watershed split, size refinement, haze removal, edges, …) was tuned against four manually annotated images (mean F1 0.51, F1@0.5 0.74) and is read from `settings/optimal_settings_v1.6.4.json`. They are no longer edited in the notebook; any one can still be changed by name with `custom_settings` (Cell 4).
-- **NUCLEI contrast from the image**: the NUCLEI channel contrast/gamma is always set from its own histogram, with the rule the settings were validated with.
-- **Nucleus size from the image**: `nuclei_diameter` is only a starting value; the typical nucleus is measured in each image and the nucleus size, resolution (`scale_factor`) and µm sizes are adapted to it (3D images).
-- **New NUCLEI steps**: out-of-focus haze removal slice by slice, optional depth (Z attenuation) correction, trim of Z flares, split of nuclei stacked in Z, nuclei the threshold missed added back, and every nucleus edge redrawn relative to its own brightness.
-- **Calibrated contrast rule** for the marker channels: contrast limits picked from each channel's histogram with the rule calibrated on the ground truths.
-
-### LIVE/DEAD notebook: v1.2.2 (`NucleoSeg3D_LD_v1.2.2.ipynb`)
-Segments LIVE/DEAD-stained images and calls every cell LIVE or DEAD, with the same workflow as NucleoSeg3D.
-- **Separate LIVE and DEAD images**: set `input_file_live` and `input_file_dead` (Cell 3) instead of one stacked `input_file`. The two images must have the same size and voxel size. They are read as one image through a small pair file (`<name>.ldpair`, written next to the LIVE file). The stain table lists their channels as `'LIVE - ...'` and `'DEAD - ...'`. With two folders (batch mode), the images are paired in name order and the pairs are printed. The outputs go to `<LIVE folder>_LD_pairs_output/`.
-- **Validated settings of NucleoSeg3D**: by default the best-scoring version (`version="best"` in Cell 4, now v1.6.41; `version="1.6.4"` gives the settings used before), read from the same `settings/` files and changed by name with `custom_settings` (Cell 4). The nuclei are segmented from the **nuclear** markers. So the contrast of each nuclear marker comes from its own histogram (gamma 1.15 with v1.6.41), the v1.6.41 histogram rule (nuclei edge fraction) reads the merged nuclear markers, the typical nucleus is measured in them, and they get the validated nuclei steps (v1.6.41: the resampling keeps the last Z slice). The v1.6.41 cell-body settings (`cyto_*`) belong to the cytoplasm of the nuclei notebook and are not used. The cell bodies (**cytoplasmic** markers) get the validated smoothing, threshold, watershed split and size refinement. The steps after the watershed (Z split, rescue, edges) were validated on nuclei only, so the cell bodies skip them.
-- **Stain table**: it starts with the LIVE and DEAD rows only. Extra stains take the next unused channel, with a guessed localization:
-  - **Add LIVE stain** (`LIVE_2`, …) adds another LIVE marker, e.g. a Hoechst counterstain;
-  - **Add DEAD stain** (`DEAD_2`, …) adds another DEAD marker;
-  - **Add other stain** adds a stain that is segmented and quantified but not part of the call.
-- **The call**: a cell positive for any DEAD marker is DEAD; one positive only for LIVE markers is LIVE (`ld_rule = "dead_priority"`). With Hoechst as `LIVE_2`: Hoechst only → LIVE, Hoechst + DEAD → DEAD. A cell positive for no LIVE and no DEAD marker is **UNCLASSIFIED**. It is reported in the summary, plots, napari (grey) and Excel, but left out of the viability, which is LIVE / (LIVE + DEAD). The batch summary has an `UNCLASSIFIED` column.
-- **Bright signal only**: LIVE/DEAD stains are binary. After the threshold, the masks of the call markers (LIVE, DEAD and any `LIVE_2` / `DEAD_2`) keep only objects whose peak stands out clearly. The peak must be at least `ld_min_brightness` (0.3) × the typical bright cell above background, and `ld_min_snr` (5) × the noise. Voxels below `ld_edge_brightness` (0.15) × the typical bright cell become background. This drops out-of-focus cells (in 2D, often light from another depth) and halos. A channel with no clearly bright object (e.g. no dead cells) ends up with no positive cells. These defaults are a starting point, not validated values. Set any factor to 0 to turn that test off.
-- **Rescue of missed nuclei off**: positivity is read from the threshold masks, so a rescued nucleus would be positive for no marker (`LD_OVERRIDES` in `helpers/optimal_settings_ld.py`; `custom_settings` can switch it back on).
-- **Resolution of your choice**: by default the image is resampled so that a nucleus spans 12–19 voxels, the range the settings were tuned at. A `scale_factor` set in `custom_settings` (Cell 4), e.g. `{"scale_factor": 0.75}`, is used as given instead, also in batch mode. Cell 8 then prints how many voxels a nucleus spans at that scale. The run time grows with the number of voxels, about as `scale_factor`³ in 3D.
-- The LIVE/DEAD call (`min_positive_fraction`, `ld_rule`) and the bright-signal filter stay experiment choices in Cell 3.
+### LIVE/DEAD notebook (`NucleoSeg3D_LD_v1.2.2.ipynb`)
+Segments LIVE/DEAD-stained images and calls every cell LIVE, DEAD or UNCLASSIFIED, with the same workflow and the best-scoring validated settings (now v1.6.41).
+- **Inputs**: separate LIVE and DEAD images (`input_file_live`, `input_file_dead`, same size and voxel size), or two folders in batch mode (paired in name order).
+- **Stain table**: LIVE and DEAD rows, plus optional extra LIVE / DEAD markers (e.g. a Hoechst counterstain as `LIVE_2`) or other stains that are quantified but not part of the call.
+- **The call** (`ld_rule = "dead_priority"`): positive for any DEAD marker → DEAD; only LIVE markers → LIVE; neither → UNCLASSIFIED (left out of the viability, LIVE / (LIVE + DEAD)).
+- **Bright signal only**: the call markers keep only objects that stand out clearly (`ld_min_brightness`, `ld_min_snr`, `ld_edge_brightness`; set to 0 to turn a test off). These defaults, `min_positive_fraction` and `ld_rule` are experiment choices (Cell 3), not validated values.
 
 > **Disclaimer:** This repository is freely available for use. The associated pipeline is currently being prepared for publication — please contact [Edoardo Borgiani](https://github.com/edoborgiani) for more information on how to use the pipeline or for collaboration enquiries.
 
 ## Features
-- **2D and 3D images**: a file without a Z stack (or a ROI with a single Z slice) is detected automatically and processed as a 2D image — segmented in the image plane, with every size reported as an area (µm²) instead of a volume; the 3D-only exports are skipped. Plain TIFFs (no OME metadata) are read by their dimensions: 3 = a 2D image with channels, 4 = a 3D stack with channels.
-- **Interactive stain table**: after loading, pick each condition's channel and display color from drop-down menus, type the marker names and tick which markers form the cytoplasm (intracellular / membrane) — no hand-written `stain_dict`. The confirmed table is saved and reused on the next run, and also names and colors the channels of the interactive ROI preview.
-- **Batch mode**: set `input_file` to a folder to process every image in it with the same settings; outputs go to `<folder>_output/<image name>/`. Images whose channel list differs from the first one are flagged before the batch starts. 2D and 3D images can be mixed.
-- **Automatic splitting of touching nuclei and cells**: a built-in first pass (including splitting a nucleus that forks into separate islands above and below its centre), then a size-based refinement that re-splits oversized labels with increasingly aggressive settings and merges small fragments into their neighbour. In addition:
-  - **split gamma**: a gamma > 1 on the intensity used to split makes the dim seams between touching objects darker faster than the signal, so the split zones are more distinct; it grows at every re-split level;
-  - **merge of split slivers**: slivers of a few pixels/voxels left by a split are merged into the closest big piece of the same split.
-- **Image processing**: normalization, resampling to isotropic voxel size, denoising, contrast, smoothing and equalization (each optional), thresholding, and watershed / StarDist / Cellpose segmentation (3D, or 2D on a 2D image).
+- **2D and 3D images**: a file without a Z stack (or a ROI with a single Z slice) is processed as a 2D image, with sizes reported as areas (µm²) and the 3D-only exports skipped. See [2D images](#2d-images).
+- **Interactive stain table**: pick each condition's channel and color from drop-down menus, type the marker names and tick which markers form the cytoplasm (intracellular / membrane). The confirmed table is saved and reused on the next run.
+- **Batch mode**: set `input_file` to a folder to process every image in it with the same settings; outputs go to `<folder>_output/<image name>/`.
+- **Automatic splitting of touching nuclei and cells**: a built-in watershed first pass, then a size-based refinement that re-splits oversized labels and merges small fragments into their neighbour.
+- **Image processing**: normalization, resampling to isotropic voxel size, denoising, contrast, smoothing and equalization (each optional: skip a cell to pass its input on unchanged; re-run from Cell 8 to change which steps run), thresholding, and watershed / StarDist / Cellpose segmentation (3D, or 2D on a 2D image).
 - **Interactive ROI selection**: set `interactive_roi = True` to drag a rectangle in a napari window instead of typing pixel coordinates.
-- **Validated settings**: the segmentation runs with settings validated against manual ground truths (`settings/optimal_settings_v1.6.41.json`; v1.6.4: `settings/optimal_settings_v1.6.4.json`). The NUCLEI contrast, the nucleus size and (v1.6.41) the settings that depend on the image quality are taken from each image.
-- **Calibrated contrast** (Cell 3, default `calibrated_contrast = True`): the contrast limits of the marker channels are picked per channel from its histogram with the calibrated rule, without the napari contrast/gamma viewer. Set `calibrated_contrast = False` to set contrast and gamma yourself in napari in Cell 8 (the viewer starts from the calibrated suggestion). A saved `<name_setup>_setup.csv` is reused either way when `use_setup = True`.
+- **Validated settings**: the segmentation runs with the best-scoring settings file in `settings/` (`version="best"`, now v1.6.41; see [Validation](#validation)). The NUCLEI contrast, the nucleus size and the settings that depend on the image quality are taken from each image.
+- **Calibrated contrast** (Cell 3, default `calibrated_contrast = True`): the marker-channel contrast is picked from each channel's histogram; `False` sets it yourself in napari. A saved `<name_setup>_setup.csv` is reused when `use_setup = True`.
 - **Napari integration**: interactive visualization at each processing step.
 - **Quantification & export**: per-cell marker statistics (for positive cells and for all cells), spatial and size distributions, Excel reports, per-cell KDE plots and a PDF report, and 3D mesh export (VTK/STL/INP, 3D images only).
 - **Helper library** (`helpers/`): all processing, quantification, visualization and export logic lives in Python modules, so the notebook stays short and readable.
@@ -89,7 +65,7 @@ The outputs go to the output folder (default `<image folder>/NucleoSeg3D_output/
 ├── NucleoSeg3D_v1.6.41.ipynb        # The NucleoSeg3D notebook (current)
 ├── NucleoSeg3D_v1.6.4.ipynb         # Previous version (v1.6.4 settings)
 ├── NucleoSeg3D_v1.6.3.ipynb         # Older version
-├── NucleoSeg3D_LD_v1.2.2.ipynb      # The LIVE/DEAD notebook (current, best settings)
+├── NucleoSeg3D_LD_v1.2.2.ipynb      # The LIVE/DEAD notebook (current)
 ├── README.md                        # This file
 ├── app/                             # Desktop app (napari window + settings panel)
 │   ├── gui.py                       # The panel, the stain table, the live layers
@@ -112,8 +88,6 @@ The outputs go to the output folder (default `<image folder>/NucleoSeg3D_output/
     ├── histogram_adapt.py           # Settings read off each channel's histogram (v1.6.41)
     └── check_speedups.py            # Checks that the faster per-cell steps give the same results
 ```
-
-v1.6.41 and the LIVE/DEAD notebook load the best-scoring settings file (`version="best"`, now v1.6.41); the v1.6.4 notebook asks for `version="1.6.4"`, so it keeps its results.
 
 ## Getting Started
 
@@ -340,94 +314,34 @@ On a server without a display (e.g. an HPC cluster over SSH), napari needs a vir
 
 ## Usage
 
-- Run the notebook cells in order. Each code cell has a one-line description right above it (**Cell N** — title), each setting is explained by a short comment on its line, and the notebook is divided into six sections: imports → inputs and setup → preparation → processing and segmentation → quantification → export.
-- The first cell calls `load_nuclei_notebook_setup()` to import all required libraries in one step; the second calls `reload_helpers()` so edits to the helper file take effect without restarting the kernel.
-- Use Napari for interactive visualization at any step.
-- All processing logic lives in `helpers/notebook_helpers.py` — customize functions there rather than in the notebook.
-- The segmentation settings live in `settings/optimal_settings_v<version>.json`; v1.6.41 and LIVE/DEAD load the best-scoring one (`version="best"`, now `optimal_settings_v1.6.41.json`), v1.6.4 its own `optimal_settings_v1.6.4.json`. To change one, name it in `custom_settings` (Cell 4), e.g. `{"nuclei_edge_fraction": 0.3}`, and re-run from Cell 4; an unknown name raises an error listing the valid ones. In v1.6.41 a setting named there is not changed by the histogram rules. A `scale_factor` named there is used as given in the LIVE/DEAD notebook; in v1.6.4 and v1.6.41 it is only the starting value, adapted to the nucleus size measured in each image.
-- **Optional processing steps:** to skip one of Cells 9–14, just don't run it and go on with the next one; to start over with other steps, re-run from Cell 8 (see [Detailed Workflow](#4-image-processing-and-segmentation-cells-9-22)).
-- **Checking the faster per-cell steps:** from the repository root, run `%run helpers/check_speedups.py` in a notebook cell (or `python helpers/check_speedups.py`). It runs the previous helpers (from git `HEAD`, or another commit given as argument) and the current ones on a synthetic image of touching nuclei, and prints SAME or DIFFERENT with both run times for every step. Run it before committing helper changes, since it compares against the last commit.
+Run the notebook cells in order. Each code cell has a one-line description above it (**Cell N** — title) and each setting a short comment on its line. Only Cells 3 and 4 need editing for a new dataset.
+
+| Cells | Section | What happens |
+| --- | --- | --- |
+| 1–2 | Imports | Load the libraries and (re)load the helpers |
+| 3–6 | Inputs and setup | Settings (input file or folder, ROI, diameters, method), exports and `custom_settings`, load the image, stain table; in batch mode Cell 6 runs the whole batch |
+| 7–8 | Preparation | Channel preview, marker contrast, histogram rules, NUCLEI contrast, nucleus size measured in the image |
+| 9–14 | Processing (optional) | Normalization, resampling, denoising + haze removal, contrast, smoothing, equalization |
+| 15–22 | Segmentation | Threshold, nuclei, cytoplasm / PCM, marker labels, aggregates, napari viewers |
+| 23–29 | Quantification | Per-cell tables, population summary, KDE / PDF report, distribution plots |
+| 30–34 | Export | VTK / STL meshes, Excel, FEA mesh (`export_vtk`, `export_stl`, `export_fea` in Cell 4) |
+
+- **Changing a setting:** the segmentation settings live in `settings/optimal_settings_v<version>.json`. To change one, name it in `custom_settings` (Cell 4), e.g. `{"nuclei_edge_fraction": 0.3}`, and re-run from Cell 4; an unknown name raises an error listing the valid ones.
+- **Customizing the code:** all processing logic lives in `helpers/notebook_helpers.py` — customize functions there rather than in the notebook.
+- **Checking the faster per-cell steps:** run `python helpers/check_speedups.py` (or `%run` it in a notebook cell) before committing helper changes. It compares the helpers of git `HEAD` with the current ones on a synthetic image and prints SAME or DIFFERENT for every step.
 
 ### 2D images
-2D images (a file without a Z stack, or a ROI with a single Z slice) are handled automatically; the image-loading cell (Cell 5) prints whether the image is 2D or 3D and sets `is_2d`.
-- **Loading:** no Z voxel size is asked — the plane is given a 1 µm thickness, so every "volume" the pipeline computes is the area in µm². Resampling never adds planes along Z.
-- **Reading plain TIFFs:** a TIFF without OME metadata is read from its own dimensions (singleton axes dropped): 2 = one 2D channel, 3 = a 2D image with channels, 4 = a 3D stack with channels (the smaller of the two extra axes is taken as the channel axis). Channel axes stated by the file (ImageJ hyperstack, RGB samples) are used as they are. OME-TIFFs are read through aicsimageio.
-- **Resolution and nucleus size:** the nucleus can't be measured in a single plane, so `nuclei_diameter` (Cell 3) is used as given: set it to the real nucleus size. The resolution (`scale_factor`) is still adapted, with the 3D rule applied to that diameter: a nucleus spans the same 12–19 pixels as on the tuned images, and the image is never upsampled. Haze removal and depth correction are skipped.
-- **Processing:** median, Gaussian and Sauvola filters run in 2D on the plane.
-- **Segmentation:** nuclei are segmented in the image plane — a watershed seeded at every bright centre separated from its neighbours by an intensity dip (so touching objects that form one round blob are still split), or Cellpose / StarDist in 2D mode — followed by the same size refinement on areas. The cytoplasm is built in the plane (membrane rings closed with a disk, Cellpose in 2D mode).
-- **Outputs:** every size is an area (`[um2]` columns, "area" in the summaries, plots and Excel report); the spatial plots show X and Y only; the VTK, STL, single-cell VTK and FEA exports are skipped.
-
-## Detailed Workflow
-
-The cells of `NucleoSeg3D_v1.6.41.ipynb`; v1.6.4 has the same cells, without the steps marked v1.6.41. The LIVE/DEAD notebook follows the same order up to Cell 18, then makes the LIVE/DEAD call (see the notebook's introduction and the [LIVE/DEAD section](#livedead-notebook-v122-nucleoseg3d_ld_v122ipynb) above).
-
-### 1. Import Libraries and Helpers (Cells 1-2)
-Cell 1 loads all required imports via `load_nuclei_notebook_setup()`. Cell 2 calls `reload_helpers()` to reload `helpers/notebook_helpers.py` without restarting the kernel.
-
-### 2. Inputs and Setup (Cells 3-6)
-- **Cell 3 — Settings.** Together with Cell 4, the only cells to edit for a new dataset:
-  - `input_file`: an image file (`.nd2`, `.tif`/`.tiff`/`.ome.tif`, `.czi`, `.lif` or `.oib`; for multi-scene `.czi`/`.lif` only the first scene is read) — or a **folder** for batch mode.
-  - `ROI`, `interactive_roi`, `name_setup`, `use_setup`, `calibrated_contrast` (marker channels: `True`, the default = from each channel's histogram with the calibrated rule, `False` = set yourself in napari; the NUCLEI contrast is always set from its histogram, Cell 8).
-  - `nuclei_diameter` (approximate: the typical nucleus is measured in the image, Cell 8), `cell_diameter` (in the image plane for a 2D image).
-  - Segmentation method: `trig_cellpose`, `trig_stardist` (both `False` = watershed, the validated method) and `trig_cellpose_cyto`.
-  - `multilabel`, `aggregate_distance_factor` (cells closer than this × `cell_diameter` form one aggregate), `pcm_thickness_factor` (PCM shell thickness = this × `cell_diameter`). Both are converted to µm, so they don't change with `scale_factor`.
-- **Cell 4 — Exports and segmentation settings**, used in single-file and batch mode:
-  - `export_vtk`, `export_stl`, `export_fea` (3D exports, Cells 30, 31, 34).
-  - `custom_settings`: `{}` keeps all validated settings. `load_optimal_settings(custom_settings, version="best")` reads them from the best-scoring settings file (now `settings/optimal_settings_v1.6.41.json`; v1.6.4 notebook: `version="1.6.4"`, `settings/optimal_settings_v1.6.4.json`) into `opt`, which the later cells use. They include `scale_factor` / `zoom_factors` (resampling), `sigma` (Gaussian smoothing), `num_plateaus` / `plateau_factor` (histogram equalization), `threshold_method` and the threshold weights, the nuclei size refinement (`size_reference`, `iterative_split`, `oversize_factor`, `max_split_iterations`, `merge_undersized`, `undersize_factor`), splitting (`split_gamma`, `split_gamma_step`, `min_piece_fraction`, the watershed `nuclei_split_config_overrides`), and the NUCLEI steps added in v1.6.4 (`z_elongation`, `z_bg_radius_um`, `nuclei_flare_trim_factor`, `nuclei_saddle_dip`, `nuclei_edge_fraction`, `nuclei_rescue_contrast`, `z_atten_correction`, …). v1.6.41 adds `nuclei_gamma`, `resample_edge_mode`, the cell-body settings (`cyto_threshold`, `cyto_membrane_close_fraction`, `cyto_membrane_fill_area_factor`, `cyto_mask_close_um`, `cyto_fill_holes`, `cyto_split_by_intensity_gradient`, `cyto_grow_um`) and the histogram rules (`adapt_to_histograms`, `histogram_rules`).
-- **Cell 5 — Load image and stain table.**
-  - Loads the image with `initialize_dataset()`, automatically choosing lazy (chunked) or eager reading from the file's size, and sets `is_2d` for a single-plane image. With `interactive_roi = True`, `select_roi_interactively()` first opens a napari window with a draggable ROI rectangle (X/Y only); with a saved stain table, its channels are named and colored after the table.
-  - Prints the channel list (`print_channel_list()`). In batch mode nothing is loaded: the metadata of every image is read and any image whose channels differ from the first one is flagged.
-  - Shows the **interactive stain table** (`edit_stain_dict()`, requires `ipywidgets`, installed with `jupyter`). One row per condition: NUCLEI and CYTOPLASM are fixed, other stains can be added or removed. Choose each condition's channel (`no` = not used) and color (blue, red, green, white, yellow, magenta), type the marker name, tick **Intracellular?** for markers that define the cytoplasm (`cyto_markers`), and **Membrane?** for membrane stains (`membrane_markers`, also included in `cyto_markers`): their rings are filled to get the cytoplasm, and the bright membrane is used as the border between touching cells. The two ticks exclude each other. The table is checked live (e.g. a channel used twice, a missing marker name). **Confirm** saves it to `<name_setup>_stain_dict.json`; with `use_setup = True` it is reloaded, already confirmed, on the next run.
-- **Cell 6 — Read the stain table and run the batch.** Reads the confirmed table into `stain_dict` / `cyto_markers`. If it isn't confirmed yet, execution stops with a message (click **Confirm**, then run again from Cell 6). In batch mode, `run_batch_folder()` then processes every image in the folder with the whole pipeline and the settings of Cells 3-4 (`batch_settings(opt)`; every image gets its own NUCLEI contrast and nucleus size; no viewers or plots; 3D exports skipped for 2D images) and stops.
-
-### 3. Preparation and Preview (Cells 7-8)
-- `prepare_and_preview()` builds the image stack and the `stain_df` table (channels not used in the stain table are dropped) and opens a napari viewer for channel inspection.
-- `prepare_stain_settings()` loads or creates per-channel contrast/gamma settings — reused from `<name_setup>_setup.csv` if it exists, otherwise picked from each channel's histogram with the calibrated rule (`calibrated_contrast = True`, default), or set interactively in napari (`calibrated_contrast = False`; starting from the calibrated suggestion, and checked against it).
-- `adapt_to_histograms()` (v1.6.41) reads each channel's histogram (background, noise, signal-to-noise ratio, bright tail; `helpers/histogram_adapt.py`) and sets the settings that follow the image quality from it (`histogram_rules`: for now the nuclei edge fraction, from the NUCLEI signal-to-noise ratio). The features and the changes are printed and written to the histogram Excel file. Settings named in `custom_settings` are kept.
-- `set_nuclei_contrast()` then sets the NUCLEI contrast/gamma from the channel's own histogram (the rule the settings were validated with; v1.6.41: gamma `nuclei_gamma` 1.15), and Cell 8 shows the complete stain settings table for review (after the napari window is closed).
-- `adapt_to_image()` measures the typical nucleus in the NUCLEI channel and adapts `nuclei_diameter`, `scale_factor` and the µm sizes to it (3D images; the changes are printed and written to the histogram Excel file).
-- Cell 8 ends with `reset_processing_steps()`: the processing of Cells 9–14 starts again from the original image.
-
-### 4. Image Processing and Segmentation (Cells 9-22)
-- **Preprocessing (Cells 9–14):** optional depth correction (`correct_depth()`, off in the validated settings), normalization (`run_normalize()`), isotropic resampling (`run_resample()`; v1.6.41 keeps the last Z slice, `resample_edge_mode`), median denoising (`run_denoise()`) followed by slice-by-slice removal of the NUCLEI out-of-focus haze (`remove_haze()`), contrast/gamma (`run_contrast_gamma()`), Gaussian smoothing (`run_smooth()`, `sigma`) and histogram equalization (`run_equalize()`, `num_plateaus` / `plateau_factor`); the values come from the validated settings (Cell 4).
-- **Optional steps:** each of Cells 9–14 can be skipped. Every step reads the most recent image computed before it (the original image is rescaled to 0–255 first, the range of the contrast settings and the threshold), and later steps that are now outdated are dropped. In Cell 15, `complete_skipped_steps()` lists the skipped steps and gives each one's stage the image of the stage before it, so the later cells find every stage they read. Without resampling, the zoom factors become 1 and the voxel size stays the original one. Skipping Cell 9 also skips the depth correction, skipping Cell 11 also skips the haze removal. Batch mode always runs every step.
-- **Thresholding (Cell 15):**
-  - Marker channels: `run_threshold()` combines a selectable global method (`threshold_method`: Otsu / median / Huang), local Sauvola thresholding and a statistical-background component (blend weights `global_threshold_weight` / `sauvola_weight` from the validated settings). The histogram marks the global and final thresholds per channel. These masks decide marker positivity.
-  - Cytoplasm: `segment_cytoplasm()` uses the **union of the stains** thresholded by `run_threshold()` — the CYTOPLASM channel and/or the intracellular markers, plus the membrane markers with their rings closed and filled (enclosed areas up to ~1.5 cell cross-sections, `build_cytoplasm_mask()`) — and assigns these voxels to the nuclei (v1.6.4: without any growth, so a cell with no stained cytoplasm keeps just its nucleus; v1.6.41: with their own threshold, and every cell is completed by the dim rim of its body, see Cytoplasm / PCM below). Cells are only grown from the nuclei when there is no CYTOPLASM channel and no ticked marker at all.
-- **Histogram export:** `export_channel_histograms()` saves the histograms of every stage that was run and a Parameters sheet (including the splitting settings, the skipped steps and, v1.6.41, the histogram features and rules) to Excel.
-- **Nuclei:** `segment_nuclei()` with watershed (default), StarDist (`trig_stardist`) or Cellpose (`trig_cellpose`). Splitting is automatic — there is no split profile to choose:
-  - the watershed first pass uses a fixed built-in configuration: it also splits touching nuclei where the nuclear signal dips between them, and always splits a nucleus whose z-slices show separate islands (e.g. two lobes above and below its centre);
-  - with `split_gamma` > 1 the nuclear intensity used by the watershed (and by the seam test of the fragment merge) is gamma-adjusted first (`apply_split_gamma()`), so the dips between touching nuclei are deeper; Cellpose/StarDist get the original image;
-  - the pieces of each split smaller than `min_piece_fraction` × a nucleus are merged into the closest big piece of the same split (`absorb_small_split_pieces()`);
-  - then, for every method, a size-based refinement sets a reference nucleus size (`size_reference`), merges fragments smaller than `undersize_factor` × reference into a touching neighbour (only if the result is still one plausible nucleus with no dark seam at the contact), and re-splits labels bigger than `oversize_factor` × reference with increasingly aggressive settings ('aggressive' → 'very aggressive' → 'extreme') and, with `split_gamma_step`, a higher gamma at each level. Labels that can't be fixed are kept, never deleted.
-  - after the size refinement (v1.6.4, 3D NUCLEI channel): Z flares are trimmed, labels holding several nuclei are split at an intensity saddle, nuclei stacked in Z are split by size, nuclei the threshold missed are added back, and every nucleus edge is redrawn at `nuclei_edge_fraction` of its own peak. The recap table gives each nucleus's final label.
-  - All these settings come from `segmentation_settings(opt)` (Cell 4).
-  - On a 2D image the same steps run in the image plane (see [2D images](#2d-images)).
-- **Cytoplasm / PCM:** `segment_cytoplasm()` builds the cytoplasm from the CYTOPLASM channel (optionally shaped with Cellpose, `trig_cellpose_cyto = True`), otherwise from the intracellular markers, otherwise by growing the nuclei; touching cells are split where the marker signal fades and where a membrane marker is bright — on intensities gamma-adjusted with `split_gamma`, so the borders between cells are more distinct. v1.6.41 (`cytoplasm_settings(opt)`): the cytoplasm / membrane stains get their own threshold (`cyto_threshold`), the membrane rings are closed and filled with tuned sizes, small gaps in the mask are closed (`cyto_mask_close_um`), and every cell is completed by the dim rim of its body below the stain threshold, up to `cyto_grow_um` µm without overlapping its neighbours. `segment_pcm()` adds the pericellular matrix shell, `pcm_thickness_factor` × `cell_diameter` µm thick.
-- **Label assignment and aggregates:** `assign_channel_labels()` links cells to marker channels; `detect_aggregates()` groups cells closer than `aggregate_distance_factor` × `cell_diameter` µm into aggregates.
-- **Visualization:** `view_processing_results()` opens napari viewers with the original image, every processing step that was run (the last one, the thresholded image, starts visible) and the segmentation, including "Thresh islands" layers to check the threshold masks.
-
-### 5. Quantification and Analysis (Cells 23-29)
-Marker intensity is reported both for **positive cells** (cells that passed that marker's threshold) and for **all cells**. Sizes are volumes, or areas for a 2D image.
-- `compute_percell_marker_intensity_df()` and `build_labels_df()`: per-cell marker intensity, overlap, size and position.
-- `print_population_summary()`: counts and percentages per condition.
-- `build_full_labels_df()`: the full table at original (non-resampled) resolution for export.
-- `build_histogram_report()`: per-nucleus KDE plots and a PDF report.
-- `plot_spatial_distributions()` (X/Y/Z, X/Y for a 2D image), `plot_size_distributions()` and `plot_marker_intensity_clouds()` (flow-cytometry-style intensity vs cytoplasm size plot, saved as PNG).
-
-### 6. Export (Cells 30-34)
-Each 3D export can be switched off in Cell 4 (`export_vtk`, `export_stl`, `export_fea`).
-- **3D meshes (3D images only):** VTK volumes (`build_vtk_volumes()`) and per-marker STL meshes (`export_marker_stl()`) for ParaView or similar. Set `export_nuc_3D_vtk = True` in Cell 32 itself to also export a single cell as a VTK sub-volume.
-- **Excel:** full quantification tables, stain settings and processing parameters (`export_quantification_to_excel()`, saved as `<file>_segmentation.xlsx`), with areas instead of volumes for a 2D image.
-- **FEA (3D images only):** Abaqus `.inp` mesh via tetrahedralization (`export_fea_mesh()`, using `tetgen`), saved as `<file>_FEA.inp`: node coordinates in µm (X, Y, Z), one element set per nucleus (`cell1`, `cell2`, …).
+2D images are detected automatically (Cell 5 prints whether the image is 2D or 3D).
+- The plane is given a 1 µm thickness, so every "volume" is an area in µm².
+- Plain TIFFs without OME metadata are read by their dimensions: 2 = one 2D channel, 3 = a 2D image with channels, 4 = a 3D stack with channels.
+- The nucleus can't be measured in a single plane, so set `nuclei_diameter` (Cell 3) to the real nucleus size.
+- The VTK, STL, single-cell VTK and FEA exports are skipped.
 
 ## Validation
 
 The segmentation settings were tuned against manually annotated 3D images (the ground truths). The scores and the tuning records are stored with the settings, in `settings/optimal_settings_v<version>.json`. The tuning scripts and ground-truth images are not part of this repository.
 
 **Score.** Nuclei are matched to the annotation by overlap (IoU). F1@0.5 counts a nucleus as found when it overlaps its annotation by IoU ≥ 0.5; mean F1 averages the F1 over IoU 0.5–0.75, so it also rewards accurate outlines.
-
-### v1.6.41 (`optimal_settings_v1.6.41.json`)
 
 Six ground truths, each scored **as a new image**: calibrated NUCLEI contrast, nucleus size measured in the image and edge fraction from its own NUCLEI histogram.
 
@@ -443,14 +357,9 @@ Six ground truths, each scored **as a new image**: calibrated NUCLEI contrast, n
 
 The last column is the previous internal tuning round (no histogram rule, one shared edge fraction) on the same six images, scored the same way.
 
-- **Histogram rule** (nuclei edge fraction from the NUCLEI signal-to-noise ratio): checked leave-one-image-out, i.e. fitted on five images and scored on the sixth. Mean F1 0.552 with the rule, against 0.540 for the best single shared edge fraction. Other candidate rules (NUCLEI gamma, rescue contrast, cell-body threshold and growth) did not beat one shared value and were left out.
-- **Cell bodies**: scored against Cellpose (cyto3) cell bodies of the annotated nuclei, as mean cell IoU: 0.556 over the six images with the v1.6.41 cell-body settings (0.477–0.652 per image). These are not manual annotations of the cell bodies, so they measure agreement with Cellpose rather than accuracy.
-
-### v1.6.4 (`optimal_settings_v1.6.4.json`)
-
-Four ground truths: mean F1 0.509, F1@0.5 0.736. These scores used each image's own contrast and edge fraction, so they are not directly comparable with the v1.6.41 scores, where every image is treated as new.
-
-The LIVE/DEAD notebook uses the best-scoring settings (now v1.6.41), validated on the nuclei of the nuclei notebook, not on LIVE/DEAD images. Its call (`min_positive_fraction`, `ld_rule`) and bright-signal filter have not been validated against annotations.
+- **Histogram rule** (nuclei edge fraction from the NUCLEI signal-to-noise ratio): checked leave-one-image-out, i.e. fitted on five images and scored on the sixth. Mean F1 0.552 with the rule, against 0.540 for the best single shared edge fraction.
+- **Cell bodies**: scored against Cellpose (cyto3) cell bodies of the annotated nuclei, as mean cell IoU: 0.556 over the six images (0.477–0.652 per image). These measure agreement with Cellpose rather than accuracy.
+- **LIVE/DEAD**: uses the same settings, validated on nuclei, not on LIVE/DEAD images. Its call and bright-signal filter have not been validated against annotations.
 
 ## Requirements
 See `install/requirements.txt` for the full list. Key dependencies:
