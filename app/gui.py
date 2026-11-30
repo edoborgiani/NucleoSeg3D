@@ -1,20 +1,24 @@
-"""NucleoSeg3D desktop app: the notebook pipeline in one napari window.
+"""NucleoSeg3D desktop app: the notebook pipelines in one napari window.
 
 A settings panel is docked on the right of napari:
 
-1. Choose the image and press **Read file**: the channels and the voxel size
-   are read from the file and the stain table is filled in (or loaded from
-   ``<name_setup>_stain_dict.json`` in the output folder).
-2. Check the stain table and the settings, press **Run**: the pipeline of
-   the notebook (v1.6.41, validated settings) runs in the background and
-   every step appears in napari as soon as it is done (original channels,
-   normalized, resampled, denoised, contrast, smoothed, equalized, threshold
-   islands, nuclei, cell bodies, PCM, marker-positive cells, aggregates).
-   The outputs (Excel, PDF, histograms, optional VTK/STL/FEA) are written to
-   the output folder.
+1. **Analysis**: nuclei segmentation (NucleoSeg3D v1.6.41) or LIVE/DEAD
+   (NucleoSeg3D LD v1.2.2), and the validated settings version (the
+   best-scoring one is marked and chosen by default). The rest of the panel
+   follows the analysis chosen.
+2. **Image**: choose the image (LIVE/DEAD: optionally a separate DEAD image)
+   and press **Read file**: the channels, the voxel size and the image size
+   are read; the ROI is set to the whole image. Tick *Draw the ROI* to see
+   the image in napari and drag the yellow rectangle.
+3. **Stain table**: filled in from the channels (or loaded from the saved
+   table of the experiment).
+4. **Segmentation**: sizes, method, which processing steps run, the
+   settings of the analysis.
+5. **Run**: the pipeline runs in the background and every step appears in
+   napari as soon as it is done; the outputs are written to the output folder.
 
 The processing is done by ``app/pipeline.py``, which calls the same helpers
-(``helpers/``) as the notebook.
+(``helpers/``) as the notebooks.
 """
 
 from __future__ import annotations
@@ -32,12 +36,14 @@ import matplotlib
 matplotlib.use("Agg")
 warnings.filterwarnings("ignore", message=".*non-interactive.*cannot be shown")
 
+import numpy as np  # noqa: E402
 import napari  # noqa: E402
 from napari.qt.threading import create_worker  # noqa: E402
 from qtpy.QtCore import QObject, Qt, Signal  # noqa: E402
 from qtpy.QtGui import QTextCursor  # noqa: E402
 from qtpy.QtWidgets import (  # noqa: E402
     QAbstractItemView,
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
@@ -53,8 +59,10 @@ from qtpy.QtWidgets import (  # noqa: E402
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QRadioButton,
     QScrollArea,
     QSpinBox,
+    QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
     QToolButton,
@@ -74,6 +82,17 @@ DEFAULT_OUTPUT_NAME = "NucleoSeg3D_output"
 
 # Layer groups of the processing stages: only the latest one is shown.
 IMAGE_STAGES = ("ORIGINAL", "NORMALIZED", "ZOOMED", "DENOISED", "CORRECTED", "FILTERED", "EQ")
+
+MODE_LABELS = {
+    "nuclei": "Nuclei segmentation",
+    "ld": "LIVE/DEAD",
+}
+MODE_DESCRIPTIONS = {
+    "nuclei": "<i>NucleoSeg3D v1.6.41: nuclei, cell bodies, pericellular matrix, "
+              "marker-positive cells and aggregates.</i>",
+    "ld": "<i>NucleoSeg3D LD v1.2.2: nuclei from the nuclear markers, cell bodies from "
+          "the cytoplasmic markers, and a LIVE / DEAD call for every cell.</i>",
+}
 
 
 # --------------------------------------------------------------------------
@@ -141,6 +160,14 @@ def _available(module):
         return False
 
 
+def _set_row_visible(form, field, visible):
+    """Show / hide one row of a QFormLayout (label and field)."""
+    field.setVisible(visible)
+    label = form.labelForField(field)
+    if label is not None:
+        label.setVisible(visible)
+
+
 class PathField(QWidget):
     """A line edit with a browse button, for a file or a folder."""
 
@@ -173,20 +200,23 @@ class PathField(QWidget):
 
 
 # --------------------------------------------------------------------------
-# Stain table (the Qt version of the notebook's Cell 5 table)
+# Stain tables (the Qt versions of the notebooks' Cell 5 tables)
 # --------------------------------------------------------------------------
 
 class StainTable(QWidget):
-    """One row per condition: name, marker, channel, colour, intracellular /
-    membrane ticks. NUCLEI and CYTOPLASM are fixed rows. Checked with the same
-    rules as the notebook (``helpers.validate_stain_rows``)."""
+    """Base stain table: one row per condition with its name, marker, channel
+    and colour, plus the columns of the analysis (subclasses). Fixed rows
+    (e.g. NUCLEI, LIVE) can't be renamed or removed."""
 
-    COLUMNS = ("Condition", "Marker", "Channel", "Color", "Intracellular", "Membrane")
+    COLUMNS = ("Condition", "Marker", "Channel", "Color")
+    FIXED = ()
+    MARKER_HINTS = {}
     changed = Signal()
 
     def __init__(self):
         super().__init__()
         self.channels = []
+        self._load_notes = []
         self.table = QTableWidget(0, len(self.COLUMNS))
         self.table.setHorizontalHeaderLabels(self.COLUMNS)
         self.table.verticalHeader().setVisible(False)
@@ -199,25 +229,47 @@ class StainTable(QWidget):
         self.table.setMinimumHeight(150)
         self.table.itemChanged.connect(self._item_changed)
 
-        add = QPushButton("Add stain")
-        add.clicked.connect(lambda: self._add_row(self._new_row()))
-        remove = QPushButton("Remove stain")
+        buttons = QHBoxLayout()
+        for label, tooltip, callback in self.buttons():
+            button = QPushButton(label)
+            button.setToolTip(tooltip)
+            button.clicked.connect(callback)
+            buttons.addWidget(button)
+        remove = QPushButton("Remove")
+        remove.setToolTip("Remove the selected stain")
         remove.clicked.connect(self._remove_selected)
+        buttons.addWidget(remove)
+        buttons.addStretch(1)
         self.status = QLabel()
         self.status.setWordWrap(True)
 
-        buttons = QHBoxLayout()
-        buttons.addWidget(add)
-        buttons.addWidget(remove)
-        buttons.addStretch(1)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.table)
         layout.addLayout(buttons)
         layout.addWidget(self.status)
         self.changed.connect(self._update_status)
-        self._load_notes = []
         self._update_status()
+
+    # ---- to define in the subclasses -------------------------------------
+
+    def buttons(self):
+        return []
+
+    def default_rows(self, channels):
+        raise NotImplementedError
+
+    def load_saved(self, path, channels):
+        raise NotImplementedError
+
+    def _validate_rows(self, rows, channels, notes):
+        raise NotImplementedError
+
+    def _add_extra_cells(self, r, row, fixed):
+        pass
+
+    def _extra_values(self, r, fixed):
+        return {}
 
     # ---- content ------------------------------------------------------
 
@@ -231,17 +283,8 @@ class StainTable(QWidget):
         self.table.blockSignals(False)
         self.changed.emit()
 
-    def _new_row(self):
-        taken = {r["condition"] for r in self.rows()}
-        n = 1
-        while f"STAIN_{n}" in taken:
-            n += 1
-        return dict(condition=f"STAIN_{n}", marker="", channel=nh._STAIN_NO_CHANNEL,
-                    color=nh.STAIN_COLORS[n % len(nh.STAIN_COLORS)], intracellular=False,
-                    membrane=False)
-
     def _add_row(self, row, emit=True):
-        fixed = row["condition"] in nh._STAIN_FIXED_CONDITIONS
+        fixed = row["condition"] in self.FIXED
         r = self.table.rowCount()
         self.table.blockSignals(True)
         self.table.insertRow(r)
@@ -253,7 +296,9 @@ class StainTable(QWidget):
             font.setBold(True)
             condition.setFont(font)
         self.table.setItem(r, 0, condition)
-        self.table.setItem(r, 1, QTableWidgetItem(row.get("marker", "")))
+        marker = QTableWidgetItem(row.get("marker", ""))
+        marker.setToolTip(self.MARKER_HINTS.get(row["condition"], "Marker name"))
+        self.table.setItem(r, 1, marker)
 
         channel = QComboBox()
         channel.addItems([nh._STAIN_NO_CHANNEL] + self.channels)
@@ -269,14 +314,7 @@ class StainTable(QWidget):
         color.currentIndexChanged.connect(lambda _: self.changed.emit())
         self.table.setCellWidget(r, 3, color)
 
-        membrane = bool(row.get("membrane")) and not fixed
-        for col, checked in ((4, bool(row.get("intracellular")) and not fixed and not membrane),
-                             (5, membrane)):
-            item = QTableWidgetItem()
-            # NUCLEI / CYTOPLASM: no tick (greyed out)
-            item.setFlags(Qt.NoItemFlags if fixed else (Qt.ItemIsUserCheckable | Qt.ItemIsEnabled))
-            item.setCheckState(Qt.Checked if checked else Qt.Unchecked)
-            self.table.setItem(r, col, item)
+        self._add_extra_cells(r, row, fixed)
         self.table.blockSignals(False)
         if emit:
             self.changed.emit()
@@ -284,17 +322,12 @@ class StainTable(QWidget):
     def _remove_selected(self):
         rows = sorted({i.row() for i in self.table.selectedIndexes()}, reverse=True)
         for r in rows:
-            if self.table.item(r, 0).text() in nh._STAIN_FIXED_CONDITIONS:
-                continue  # NUCLEI and CYTOPLASM stay (set their channel to 'no')
+            if self.table.item(r, 0).text() in self.FIXED:
+                continue  # fixed rows stay (set their channel to 'no')
             self.table.removeRow(r)
         self.changed.emit()
 
     def _item_changed(self, item):
-        # A marker is either intracellular or membrane, not both.
-        if item.column() in (4, 5) and item.checkState() == Qt.Checked:
-            other = self.table.item(item.row(), 9 - item.column())
-            if other is not None and other.checkState() == Qt.Checked:
-                other.setCheckState(Qt.Unchecked)
         self._load_notes = []
         self.changed.emit()
 
@@ -302,23 +335,28 @@ class StainTable(QWidget):
         out = []
         for r in range(self.table.rowCount()):
             condition = self.table.item(r, 0).text().strip().upper()
-            fixed = condition in nh._STAIN_FIXED_CONDITIONS
+            fixed = condition in self.FIXED
             out.append(dict(
                 condition=condition,
                 marker=(self.table.item(r, 1).text() if self.table.item(r, 1) else "").strip(),
                 channel=self.table.cellWidget(r, 2).currentText(),
                 color=self.table.cellWidget(r, 3).currentText(),
-                intracellular=not fixed and self.table.item(r, 4).checkState() == Qt.Checked,
-                membrane=not fixed and self.table.item(r, 5).checkState() == Qt.Checked,
+                **self._extra_values(r, fixed),
             ))
         return out
+
+    def display_names(self):
+        """``{channel: (layer name, colour)}`` of the used channels (for the ROI preview)."""
+        return {r["channel"]: (f"{r['condition']} ({r['marker']})" if r["marker"]
+                               else r["condition"], r["color"])
+                for r in self.rows() if r["channel"] != nh._STAIN_NO_CHANNEL}
 
     # ---- checks -------------------------------------------------------
 
     def validate(self):
         if not self.table.rowCount():
             return ["Read a file first (the stain table needs its channels)."], []
-        return nh.validate_stain_rows(self.rows(), self.channels, self._load_notes)
+        return self._validate_rows(self.rows(), self.channels, self._load_notes)
 
     def _update_status(self):
         errors, notes = self.validate()
@@ -329,6 +367,105 @@ class StainTable(QWidget):
         if notes:
             text += "<br><i>" + "<br>".join(notes) + "</i>"
         self.status.setText(text)
+
+
+class NucleiStainTable(StainTable):
+    """Nuclei segmentation: NUCLEI and CYTOPLASM fixed rows, intracellular /
+    membrane ticks (checked as ``helpers.validate_stain_rows``)."""
+
+    COLUMNS = ("Condition", "Marker", "Channel", "Color", "Intracellular", "Membrane")
+    FIXED = tuple(nh._STAIN_FIXED_CONDITIONS)
+
+    def buttons(self):
+        return [("Add stain", "Another stain (STAIN_<n>)", lambda: self._add_row(self._new_row()))]
+
+    def default_rows(self, channels):
+        return nh._default_stain_rows(channels)
+
+    def load_saved(self, path, channels):
+        return nh.load_saved_stain_rows(path, channels)
+
+    def _validate_rows(self, rows, channels, notes):
+        return nh.validate_stain_rows(rows, channels, notes)
+
+    def _new_row(self):
+        taken = {r["condition"] for r in self.rows()}
+        n = 1
+        while f"STAIN_{n}" in taken:
+            n += 1
+        return dict(condition=f"STAIN_{n}", marker="", channel=nh._STAIN_NO_CHANNEL,
+                    color=nh.STAIN_COLORS[n % len(nh.STAIN_COLORS)], intracellular=False,
+                    membrane=False)
+
+    def _add_extra_cells(self, r, row, fixed):
+        membrane = bool(row.get("membrane")) and not fixed
+        for col, checked in ((4, bool(row.get("intracellular")) and not fixed and not membrane),
+                             (5, membrane)):
+            item = QTableWidgetItem()
+            # NUCLEI / CYTOPLASM: no tick (greyed out)
+            item.setFlags(Qt.NoItemFlags if fixed else (Qt.ItemIsUserCheckable | Qt.ItemIsEnabled))
+            item.setCheckState(Qt.Checked if checked else Qt.Unchecked)
+            self.table.setItem(r, col, item)
+
+    def _extra_values(self, r, fixed):
+        return dict(
+            intracellular=not fixed and self.table.item(r, 4).checkState() == Qt.Checked,
+            membrane=not fixed and self.table.item(r, 5).checkState() == Qt.Checked,
+        )
+
+    def _item_changed(self, item):
+        # A marker is either intracellular or membrane, not both.
+        if item.column() in (4, 5) and item.checkState() == Qt.Checked:
+            other = self.table.item(item.row(), 9 - item.column())
+            if other is not None and other.checkState() == Qt.Checked:
+                self.table.blockSignals(True)
+                other.setCheckState(Qt.Unchecked)
+                self.table.blockSignals(False)
+        super()._item_changed(item)
+
+
+class LDStainTable(StainTable):
+    """LIVE/DEAD: LIVE and DEAD fixed rows, each marker nuclear or cytoplasmic
+    (checked as ``helpers.validate_ld_stain_rows``)."""
+
+    COLUMNS = ("Condition", "Marker", "Channel", "Color", "Localization")
+    FIXED = tuple(nh._LD_FIXED_CONDITIONS)
+    MARKER_HINTS = {"LIVE": "e.g. CALCEIN", "DEAD": "e.g. ETHD-1"}
+    LOCALIZATIONS = (("Nuclear", "nuclear"), ("Cytoplasmic", "cytoplasmic"))
+
+    def buttons(self):
+        return [
+            ("Add LIVE stain", "Another LIVE marker (LIVE_2, ...), e.g. Hoechst: a cell positive "
+                               "for it only is LIVE, with a DEAD marker too it is DEAD",
+             lambda: self._add_row(nh.new_ld_stain_row(self.rows(), self.channels, "LIVE"))),
+            ("Add DEAD stain", "Another DEAD marker (DEAD_2, ...)",
+             lambda: self._add_row(nh.new_ld_stain_row(self.rows(), self.channels, "DEAD"))),
+            ("Add other stain", "Segmented and quantified, not in the LIVE/DEAD call",
+             lambda: self._add_row(nh.new_ld_stain_row(self.rows(), self.channels))),
+        ]
+
+    def default_rows(self, channels):
+        return nh._default_ld_stain_rows(channels)
+
+    def load_saved(self, path, channels):
+        return nh.load_saved_ld_stain_rows(path, channels)
+
+    def _validate_rows(self, rows, channels, notes):
+        return nh.validate_ld_stain_rows(rows, channels, notes)
+
+    def _add_extra_cells(self, r, row, fixed):
+        combo = QComboBox()
+        for label, value in self.LOCALIZATIONS:
+            combo.addItem(label, value)
+        value = row.get("localization")
+        combo.setCurrentIndex(1 if value == "cytoplasmic" else 0)
+        combo.setToolTip("Nuclear: stains the nucleus (e.g. EthD-1, PI, Hoechst). "
+                         "Cytoplasmic: stains the cell body (e.g. calcein).")
+        combo.currentIndexChanged.connect(lambda _: self.changed.emit())
+        self.table.setCellWidget(r, 4, combo)
+
+    def _extra_values(self, r, fixed):
+        return dict(localization=self.table.cellWidget(r, 4).currentData())
 
 
 # --------------------------------------------------------------------------
@@ -342,11 +479,16 @@ class SegmentationPanel(QWidget):
         super().__init__()
         self.viewer = viewer
         self._worker = None
+        self._preview_worker = None
         self._file_info = None
-        self._file_read = None          # path the file info belongs to
+        self._file_key = None           # (image, DEAD image) the file info belongs to
         self._groups = {}               # layer group -> [layers] of the current run
         self._shown_stage = None
+        self._preview_layers = []       # the whole image, for drawing the ROI
+        self._roi_layer = None          # the yellow ROI rectangle
+        self._syncing_roi = False
         self._build_ui()
+        self._on_mode_changed()
 
     # ---- UI ------------------------------------------------------------
 
@@ -354,20 +496,54 @@ class SegmentationPanel(QWidget):
         content = QWidget()
         layout = QVBoxLayout(content)
 
-        # Files
-        files = QGroupBox("1. Image")
-        form = QFormLayout(files)
+        # 1. Analysis
+        analysis = QGroupBox("1. Analysis")
+        form = QFormLayout(analysis)
+        self.mode_buttons = QButtonGroup(self)
+        mode_row = QHBoxLayout()
+        self.mode_radio = {}
+        for mode in pipeline.MODES:
+            radio = QRadioButton(MODE_LABELS[mode])
+            self.mode_radio[mode] = radio
+            self.mode_buttons.addButton(radio)
+            mode_row.addWidget(radio)
+        mode_row.addStretch(1)
+        self.mode_radio["nuclei"].setChecked(True)
+        self.mode_buttons.buttonToggled.connect(lambda *_: self._on_mode_changed())
+        self.mode_description = QLabel()
+        self.mode_description.setWordWrap(True)
+        self.settings_version = QComboBox()
+        self.settings_version.setToolTip(
+            "Validated segmentation settings (settings/optimal_settings_v<version>.json). "
+            "'best' = the highest nuclei mean F1 on the manual ground truths.")
+        self._fill_settings_versions()
+        form.addRow(mode_row)
+        form.addRow(self.mode_description)
+        form.addRow("Settings", self.settings_version)
+        layout.addWidget(analysis)
+
+        # 2. Image
+        files = QGroupBox("2. Image")
+        self.files_form = form = QFormLayout(files)
         self.input_path = PathField("microscopy image (.nd2, .tif, .czi, .lif, .oib)",
-                                    tooltip="The image to analyse.")
+                                    tooltip="The image to analyse (LIVE/DEAD: the stacked image, "
+                                            "or the LIVE image if DEAD is a separate file).")
+        self.dead_path = PathField("leave empty for a multichannel image; only for a "
+                                   "separate DEAD file",
+                                   tooltip="LIVE/DEAD with separate images: the DEAD image (same "
+                                           "size and voxel size as the LIVE image). Leave empty "
+                                           "for a stacked image.")
         self.output_path = PathField(f"<image folder>/{DEFAULT_OUTPUT_NAME}", kind="folder",
                                      tooltip="Where the results, the stain table and the "
                                              "contrast setup are saved.")
         self.read_button = QPushButton("Read file")
-        self.read_button.setToolTip("Read the channels and the voxel size (not the pixels).")
+        self.read_button.setToolTip("Read the channels, the voxel size and the image size "
+                                    "(not the pixels).")
         self.read_button.clicked.connect(self.read_file)
         self.file_info = QLabel("No file read yet.")
         self.file_info.setWordWrap(True)
-        form.addRow("Input image", self.input_path)
+        form.addRow("Image", self.input_path)
+        form.addRow("DEAD image", self.dead_path)
         form.addRow("Output folder", self.output_path)
         form.addRow(self.read_button)
         form.addRow(self.file_info)
@@ -388,35 +564,52 @@ class SegmentationPanel(QWidget):
             grid.addWidget(box, 0, 2 * col + 1)
         self.roi = {}
         for name in ("x0", "x1", "y0", "y1", "z0", "z1"):
-            self.roi[name] = _int(0, 0, 1_000_000, tooltip="Region of interest in pixels / "
-                                                           "slices; 0 = full range.")
+            self.roi[name] = _int(0, 0, 1_000_000,
+                                  tooltip="Region of interest in pixels / slices (start "
+                                          "included, end excluded). Read file sets it to the "
+                                          "whole image.")
+            self.roi[name].valueChanged.connect(self._roi_typed)
         for row, axis in enumerate("xyz"):
             grid.addWidget(QLabel(f"ROI {axis}"), 1 + row, 0)
             grid.addWidget(self.roi[f"{axis}0"], 1 + row, 1, 1, 2)
             grid.addWidget(QLabel("to"), 1 + row, 3)
             grid.addWidget(self.roi[f"{axis}1"], 1 + row, 4, 1, 2)
+        self.draw_roi = QCheckBox("Draw the ROI on the image in napari")
+        self.draw_roi.setToolTip("Shows the whole image with a yellow rectangle: drag its "
+                                 "corners / edges to set the X and Y range (Z: type it above).")
+        self.draw_roi.toggled.connect(self._on_draw_roi_toggled)
+        full = QPushButton("Whole image")
+        full.setToolTip("Reset the ROI to the whole image.")
+        full.clicked.connect(self._reset_roi)
+        grid.addWidget(self.draw_roi, 4, 0, 1, 4)
+        grid.addWidget(full, 4, 4, 1, 2)
         layout.addWidget(geometry)
 
-        # Stain table
-        stains = QGroupBox("2. Stain table")
+        # 3. Stain table
+        stains = QGroupBox("3. Stain table")
         stains_layout = QVBoxLayout(stains)
         setup = QFormLayout()
         self.name_setup = QLineEdit("experiment")
         self.name_setup.setToolTip("Prefix of the stain table and contrast setup files "
-                                   "(<name>_stain_dict.json, <name>_setup.csv).")
+                                   "(<name>_stain_dict.json / <name>_ld_stain_dict.json, "
+                                   "<name>_setup.csv).")
         self.use_setup = QCheckBox("Reuse the saved stain table and contrast")
         self.use_setup.setChecked(True)
         setup.addRow("Experiment name", self.name_setup)
         setup.addRow(self.use_setup)
         stains_layout.addLayout(setup)
-        self.stain_table = StainTable()
-        stains_layout.addWidget(self.stain_table)
-        stains_layout.addWidget(QLabel("<i>Tick Intracellular or Membrane for the "
-                                       "cytoplasm / membrane stains.</i>"))
+        self.stain_tables = {"nuclei": NucleiStainTable(), "ld": LDStainTable()}
+        self.stain_stack = QStackedWidget()
+        for mode in pipeline.MODES:
+            self.stain_stack.addWidget(self.stain_tables[mode])
+        stains_layout.addWidget(self.stain_stack)
+        self.stain_hint = QLabel()
+        self.stain_hint.setWordWrap(True)
+        stains_layout.addWidget(self.stain_hint)
         layout.addWidget(stains)
 
-        # Sizes and method
-        seg = QGroupBox("3. Segmentation")
+        # 4. Segmentation
+        seg = QGroupBox("4. Segmentation")
         form = QFormLayout(seg)
         self.nuclei_diameter = _double(8.0, 0.1, 1000, suffix="µm",
                                        tooltip="Approximate nucleus diameter: only a starting "
@@ -438,28 +631,81 @@ class SegmentationPanel(QWidget):
         form.addRow(self.cellpose_cyto)
         layout.addWidget(seg)
 
+        # Processing steps (Cells 9-14)
+        steps = QGroupBox("Processing steps")
+        steps_layout = QGridLayout(steps)
+        self.step_boxes = {}
+        for i, (key, label) in enumerate(pipeline.PROCESSING_STEPS.items()):
+            box = QCheckBox(label)
+            box.setChecked(True)
+            box.setToolTip("Untick to skip: its input is passed on unchanged to the next step.")
+            box.toggled.connect(self._update_steps_note)
+            self.step_boxes[key] = box
+            steps_layout.addWidget(box, i // 2, i % 2)
+        self.steps_note = QLabel()
+        self.steps_note.setWordWrap(True)
+        steps_layout.addWidget(self.steps_note, 3, 0, 1, 2)
+        layout.addWidget(steps)
+        self._update_steps_note()
+
+        # Nuclei mode: compartments
+        self.compartments = QGroupBox("Cell compartments")
+        form = QFormLayout(self.compartments)
+        self.aggregate = _double(0.05, 0.0, 10.0, decimals=3, step=0.01, suffix="× cell diam.",
+                                 tooltip="Cells closer than this form one aggregate.")
+        self.pcm = _double(0.05, 0.0, 10.0, decimals=3, step=0.01, suffix="× cell diam.",
+                           tooltip="Thickness of the pericellular matrix shell.")
+        form.addRow("Aggregate distance", self.aggregate)
+        form.addRow("PCM thickness", self.pcm)
+        layout.addWidget(self.compartments)
+
+        # LIVE/DEAD mode: bright signal and call
+        self.ld_group = QGroupBox("LIVE/DEAD call")
+        form = QFormLayout(self.ld_group)
+        self.ld_min_brightness = _double(
+            0.3, 0.0, 1.0, decimals=2, step=0.05, suffix="× bright cell",
+            tooltip="LIVE/DEAD objects dimmer than this × the typical bright cell (above "
+                    "background) are discarded (0 = off).")
+        self.ld_edge_brightness = _double(
+            0.15, 0.0, 1.0, decimals=2, step=0.05, suffix="× bright cell",
+            tooltip="LIVE/DEAD voxels dimmer than this × the typical bright cell are "
+                    "background (0 = off).")
+        self.ld_min_snr = _double(
+            5.0, 0.0, 100.0, decimals=1, step=0.5, suffix="× noise",
+            tooltip="An object must also stand at least this × the noise above the "
+                    "background (0 = off).")
+        self.min_positive_fraction = _double(
+            0.2, 0.0, 1.0, decimals=2, step=0.05,
+            tooltip="A cell is positive for a marker when the marker covers at least this "
+                    "fraction of its compartment (nucleus or whole cell).")
+        self.ld_rule = QComboBox()
+        self.ld_rule.addItem("DEAD wins (dead_priority)", "dead_priority")
+        self.ld_rule.addItem("Higher coverage wins (coverage)", "coverage")
+        self.ld_rule.setToolTip("dead_priority: DEAD-positive -> DEAD, LIVE-positive only -> "
+                                "LIVE. coverage: the marker covering more of the cell wins.")
+        form.addRow("Min brightness", self.ld_min_brightness)
+        form.addRow("Edge brightness", self.ld_edge_brightness)
+        form.addRow("Min signal / noise", self.ld_min_snr)
+        form.addRow("Min positive fraction", self.min_positive_fraction)
+        form.addRow("Rule", self.ld_rule)
+        layout.addWidget(self.ld_group)
+
         # Quantification and exports
         quant = QGroupBox("Quantification and exports")
         form = QFormLayout(quant)
         self.multilabel = QCheckBox("Multi-marker combinations in the summary")
         self.multilabel.setChecked(True)
-        self.aggregate = _double(0.05, 0.0, 10.0, decimals=3, step=0.01, suffix="× cell diam.",
-                                 tooltip="Cells closer than this form one aggregate.")
-        self.pcm = _double(0.05, 0.0, 10.0, decimals=3, step=0.01, suffix="× cell diam.",
-                           tooltip="Thickness of the pericellular matrix shell.")
         self.export_vtk = QCheckBox("VTK volumes (ParaView, slow)")
         self.export_stl = QCheckBox("STL mesh per marker (slow)")
         self.export_fea = QCheckBox("FEA mesh, Abaqus .inp (slow)")
         form.addRow(self.multilabel)
-        form.addRow("Aggregate distance", self.aggregate)
-        form.addRow("PCM thickness", self.pcm)
         form.addRow(self.export_vtk)
         form.addRow(self.export_stl)
         form.addRow(self.export_fea)
         layout.addWidget(quant)
 
-        # Run
-        run = QGroupBox("4. Run")
+        # 5. Run
+        run = QGroupBox("5. Run")
         run_layout = QVBoxLayout(run)
         buttons = QHBoxLayout()
         self.run_button = QPushButton("Run")
@@ -474,7 +720,6 @@ class SegmentationPanel(QWidget):
         buttons.addWidget(self.stop_button, 1)
         run_layout.addLayout(buttons)
         self.progress = QProgressBar()
-        self.progress.setRange(0, len(pipeline.STEPS))
         self.progress.setValue(0)
         self.progress.setFormat("%v / %m")
         run_layout.addWidget(self.progress)
@@ -499,7 +744,23 @@ class SegmentationPanel(QWidget):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.addWidget(scroll)
-        self.setMinimumWidth(460)
+        self.setMinimumWidth(480)
+
+    def _fill_settings_versions(self):
+        try:
+            versions = pipeline.settings_versions()
+        except Exception as error:  # noqa: BLE001 - the run still works with 'best'
+            print(f"Could not list the settings files: {error}")
+            versions = []
+        if not versions:
+            self.settings_version.addItem("best", "best")
+            return
+        for v in versions:
+            label = (f"v{v['version']}" + ("  ★ best" if v["best"] else "")
+                     + f"  (mean F1 {v['mean_f1']:.2f}, F1@0.5 {v['f1_50']:.2f}, "
+                       f"{v['n_ground_truths']} ground truths)")
+            self.settings_version.addItem(label, v["version"])
+        self.settings_version.setCurrentIndex(0)  # the best one is listed first
 
     def append_log(self, text):
         self.log.moveCursor(QTextCursor.End)
@@ -510,8 +771,49 @@ class SegmentationPanel(QWidget):
         self.read_button.setEnabled(not busy)
         self.run_button.setEnabled(not busy)
         self.stop_button.setEnabled(busy)
+        for radio in self.mode_radio.values():
+            radio.setEnabled(not busy)
         if message:
             self.status.setText(message)
+
+    # ---- analysis mode -------------------------------------------------
+
+    def mode(self):
+        return next(m for m, radio in self.mode_radio.items() if radio.isChecked())
+
+    @property
+    def stain_table(self):
+        return self.stain_tables[self.mode()]
+
+    def _on_mode_changed(self):
+        mode = self.mode()
+        ld = mode == "ld"
+        self.mode_description.setText(MODE_DESCRIPTIONS[mode])
+        self.stain_stack.setCurrentWidget(self.stain_tables[mode])
+        _set_row_visible(self.files_form, self.dead_path, ld)
+        self.files_form.labelForField(self.input_path).setText(
+            "Image (all channels)" if ld else "Image")
+        self.input_path.edit.setPlaceholderText(
+            "multichannel image with the LIVE and DEAD channels (or the LIVE image only)" if ld
+            else "microscopy image (.nd2, .tif, .czi, .lif, .oib)")
+        self.compartments.setVisible(not ld)
+        self.ld_group.setVisible(ld)
+        self.stain_hint.setText(
+            "<i>Pick each condition's channel and type its marker. Each marker is "
+            "<b>nuclear</b> or <b>cytoplasmic</b>. A counterstain that should make a cell LIVE "
+            "(e.g. Hoechst) goes in with <b>Add LIVE stain</b>.</i>" if ld else
+            "<i>Tick Intracellular or Membrane for the cytoplasm / membrane stains.</i>")
+        self.progress.setRange(0, len(pipeline.steps_for(mode)))
+        self.progress.setValue(0)
+        # Both stain tables are filled by Read file: switching keeps what was typed.
+
+    def _update_steps_note(self, *_):
+        skipped = [pipeline.PROCESSING_STEPS[k] for k, box in self.step_boxes.items()
+                   if not box.isChecked()]
+        self.steps_note.setText(
+            "<span style='color:#e0a030'>Skipped: " + ", ".join(skipped)
+            + ". This departs from the validated settings.</span>" if skipped else
+            "<i>All steps run (validated settings). Untick a step to skip it.</i>")
 
     # ---- paths ---------------------------------------------------------
 
@@ -521,13 +823,21 @@ class SegmentationPanel(QWidget):
             return self.output_path.text()
         return os.path.join(os.path.dirname(os.path.abspath(input_file)), DEFAULT_OUTPUT_NAME)
 
+    def _current_key(self):
+        dead = self.dead_path.text() if self.mode() == "ld" else ""
+        image = self.input_path.text()
+        return (os.path.abspath(image) if image else "", os.path.abspath(dead) if dead else "")
+
     def _check_input(self):
         path = self.input_path.text()
         if not path:
             raise UserError("Choose an input image first.")
         if not os.path.isfile(path):
             raise UserError(f"The input image does not exist:\n{path}")
-        return os.path.abspath(path)
+        dead = self.dead_path.text() if self.mode() == "ld" else ""
+        if dead and not os.path.isfile(dead):
+            raise UserError(f"The DEAD image does not exist:\n{dead}")
+        return os.path.abspath(path), (os.path.abspath(dead) if dead else None)
 
     # ---- background work ----------------------------------------------
 
@@ -546,16 +856,18 @@ class SegmentationPanel(QWidget):
         except Exception as error:  # noqa: BLE001 - shown to the user
             self._on_error(error)
 
-    # ---- 1. read file --------------------------------------------------
+    # ---- read file -----------------------------------------------------
 
     def read_file(self):
         self._guard(self._read_file)
 
     def _read_file(self):
-        path = self._check_input()
-        print(f"\n=== Read file: {os.path.basename(path)} ===")
-        worker = create_worker(pipeline.read_file_info, path, _start_thread=False)
-        worker.returned.connect(lambda info: self._guard(lambda: self._file_read_done(path, info)))
+        path, dead = self._check_input()
+        key = self._current_key()
+        print(f"\n=== Read file: {os.path.basename(path)}"
+              + (f" + DEAD {os.path.basename(dead)}" if dead else "") + " ===")
+        worker = create_worker(pipeline.read_file_info, path, dead, _start_thread=False)
+        worker.returned.connect(lambda info: self._guard(lambda: self._file_read_done(key, info)))
         worker.errored.connect(self._on_error)
         worker.finished.connect(lambda: self._set_busy(False))
         self._worker = worker
@@ -563,8 +875,8 @@ class SegmentationPanel(QWidget):
         self.stop_button.setEnabled(False)
         worker.start()
 
-    def _file_read_done(self, path, info):
-        self._file_info, self._file_read = info, path
+    def _file_read_done(self, key, info):
+        self._file_info, self._file_key = info, key
         z, y, x, c = info["shape"]
         print(f"Shape (Z, Y, X, C) = {info['shape']}, voxel size (X, Y, Z) = "
               f"{info['voxel_size']} um, channels: {info['channels']}")
@@ -581,31 +893,182 @@ class SegmentationPanel(QWidget):
             box.setValue(value if value is not None else (0.0 if not needed else 1.0))
             box.setToolTip(f"{axis} voxel size read from the file." if not needed else
                            f"The file has no {axis} voxel size: type it here (µm).")
+        self._set_roi_limits(info["shape"], info["is_2d"])
         if not info["channels"]:
             raise UserError("No channel names found in the file metadata: the stain table "
                             "cannot be filled in.")
+        for mode in pipeline.MODES:
+            self._fill_stain_table(mode)
 
-        rows, notes = None, []
-        if self.use_setup.isChecked():
-            saved = os.path.join(self._output_dir(), f"{self.name_setup.text().strip()}_stain_dict.json")
-            rows, notes = nh.load_saved_stain_rows(saved, info["channels"])
-        self.stain_table.set_rows(info["channels"], rows or nh._default_stain_rows(info["channels"]),
-                                  notes)
+        self._remove_preview()
+        if self.draw_roi.isChecked():
+            self._show_preview()
         missing = [a for a in "XYZ" if self.voxel[a].isEnabled()]
         self.status.setText(
             ("Type the missing voxel size (" + ", ".join(missing) + "), then " if missing else "")
             + "check the stain table (a marker name for every channel used) and press Run.")
 
-    # ---- 2. run --------------------------------------------------------
+    def _fill_stain_table(self, mode):
+        info = self._file_info
+        table = self.stain_tables[mode]
+        rows, notes = None, []
+        if self.use_setup.isChecked():
+            saved = os.path.join(self._output_dir(), pipeline.stain_table_file(
+                self.name_setup.text().strip() or "experiment", mode))
+            rows, notes = table.load_saved(saved, info["channels"])
+        table.set_rows(info["channels"], rows or table.default_rows(info["channels"]), notes)
 
-    def settings(self, input_file):
+    # ---- ROI -----------------------------------------------------------
+
+    def _set_roi_limits(self, shape, is_2d):
+        """ROI range of the image just read: start 0, end = the image size."""
+        z, y, x, _ = shape
+        self._syncing_roi = True
+        try:
+            for axis, size in (("x", x), ("y", y), ("z", z)):
+                start, end = self.roi[f"{axis}0"], self.roi[f"{axis}1"]
+                start.setRange(0, max(0, size - 1))
+                end.setRange(1, max(1, size))
+                start.setValue(0)
+                end.setValue(size)
+            for name in ("z0", "z1"):
+                self.roi[name].setEnabled(not is_2d)
+        finally:
+            self._syncing_roi = False
+
+    def _reset_roi(self):
+        if self._file_info is None:
+            return
+        self._set_roi_limits(self._file_info["shape"], self._file_info["is_2d"])
+        self._roi_typed()
+
+    def _roi_values(self):
+        return tuple(self.roi[k].value() for k in ("x0", "x1", "y0", "y1", "z0", "z1"))
+
+    def _check_roi(self):
+        x0, x1, y0, y1, z0, z1 = roi = self._roi_values()
+        for axis, start, end in (("X", x0, x1), ("Y", y0, y1), ("Z", z0, z1)):
+            if end <= start:
+                raise UserError(f"ROI {axis}: the end ({end}) must be larger than the "
+                                f"start ({start}).")
+        return roi
+
+    def _voxel_xyz(self):
+        """Voxel size (X, Y, Z) in um: from the file, else as typed (1 if unknown)."""
+        info = self._file_info or {"voxel_size": (None, None, None), "is_2d": False}
+        out = []
+        for axis, value in zip("XYZ", info["voxel_size"]):
+            if axis == "Z" and info["is_2d"]:
+                out.append(1.0)
+            else:
+                out.append(value or self.voxel[axis].value() or 1.0)
+        return tuple(out)
+
+    def _rect(self):
+        x0, x1, y0, y1, _, _ = self._roi_values()
+        return np.array([[y0, x0], [y0, x1], [y1, x1], [y1, x0]], dtype=float)
+
+    def _on_draw_roi_toggled(self, checked):
+        if not checked:
+            self._remove_preview()
+        elif self._file_info is None:
+            self.status.setText("Press Read file: the image is shown to draw the ROI.")
+        else:
+            self._guard(self._show_preview)
+
+    def _show_preview(self):
+        path = self._file_info["input_file"]
+        print("Loading the whole image to draw the ROI…")
+        worker = create_worker(pipeline.load_preview, path, _start_thread=False)
+        worker.returned.connect(lambda data: self._guard(lambda: self._preview_loaded(path, data)))
+        worker.errored.connect(self._on_error)
+        self._preview_worker = worker
+        self.status.setText("Loading the image to draw the ROI…")
+        worker.start()
+
+    def _preview_loaded(self, path, data):
+        if self._file_info is None or self._file_info["input_file"] != path \
+                or not self.draw_roi.isChecked():
+            return  # another file was read meanwhile, or the box was unticked
+        self._remove_preview()
+        r_x, r_y, r_z = self._voxel_xyz()
+        names = self.stain_table.display_names()
+        channels = self._file_info["channels"]
+        default_colors = ("gray", "red", "green", "blue", "magenta", "cyan", "yellow")
+        for c in range(data.shape[-1]):
+            channel = channels[c] if c < len(channels) else f"Channel {c}"
+            name, color = names.get(channel, (channel, None))
+            colormap = nh._napari_colormap(color) if color else default_colors[c % 7]
+            layer = self.viewer.add_image(data[..., c], name=f"Preview {name}",
+                                          colormap=colormap, blending="additive",
+                                          scale=(r_z, r_y, r_x))
+            self._preview_layers.append(layer)
+        _, y, x, _ = self._file_info["shape"]
+        self._roi_layer = self.viewer.add_shapes(
+            [self._rect()], shape_type="rectangle", name="ROI", edge_color="yellow",
+            face_color="transparent", edge_width=max(2, round(0.004 * max(x, y))),
+            scale=(r_y, r_x))
+        self._roi_layer.events.data.connect(self._roi_drawn)
+        self.viewer.layers.selection.active = self._roi_layer
+        self._roi_layer.mode = "select"
+        self._roi_layer.selected_data = {0}
+        self.viewer.reset_view()
+        self.status.setText("Drag the corners / edges of the yellow ROI rectangle (X and Y; "
+                            "type the Z range in the panel), then press Run.")
+
+    def _roi_drawn(self, event=None):
+        """The rectangle was moved / resized: copy it to the ROI fields."""
+        layer = self._roi_layer
+        if self._syncing_roi or layer is None or self._file_info is None or not len(layer.data):
+            return
+        _, y_size, x_size, _ = self._file_info["shape"]
+        verts = np.asarray(layer.data[-1])[:, -2:]
+        y0, x0 = np.floor(verts.min(axis=0)).astype(int)
+        y1, x1 = np.ceil(verts.max(axis=0)).astype(int)
+        x0, x1 = int(np.clip(x0, 0, x_size - 1)), int(np.clip(x1, 1, x_size))
+        y0, y1 = int(np.clip(y0, 0, y_size - 1)), int(np.clip(y1, 1, y_size))
+        self._syncing_roi = True
+        try:
+            for name, value in (("x0", x0), ("x1", max(x1, x0 + 1)),
+                                ("y0", y0), ("y1", max(y1, y0 + 1))):
+                self.roi[name].setValue(value)
+        finally:
+            self._syncing_roi = False
+
+    def _roi_typed(self, *_):
+        """A ROI field was typed: move the rectangle to it."""
+        layer = self._roi_layer
+        if self._syncing_roi or layer is None or layer not in self.viewer.layers:
+            return
+        self._syncing_roi = True
+        try:
+            layer.selected_data = set(range(layer.nshapes))
+            layer.remove_selected()
+            layer.add([self._rect()], shape_type="rectangle", edge_color="yellow",
+                      face_color="transparent")
+        except Exception as error:  # noqa: BLE001 - only the drawing
+            print(f"Could not move the ROI rectangle: {error}")
+        finally:
+            self._syncing_roi = False
+
+    def _remove_preview(self):
+        for layer in self._preview_layers + ([self._roi_layer] if self._roi_layer else []):
+            if layer in self.viewer.layers:
+                self.viewer.layers.remove(layer)
+        self._preview_layers, self._roi_layer = [], None
+
+    # ---- run -----------------------------------------------------------
+
+    def settings(self, input_file, roi, live_file=None, dead_file=None):
         method = self.method.currentData()
         voxel = tuple(self.voxel[a].value() if self.voxel[a].isEnabled() else None for a in "XYZ")
         return pipeline.RunSettings(
             input_file=input_file,
             output_dir=self._output_dir(),
             stain_rows=self.stain_table.rows(),
-            roi=tuple(self.roi[k].value() for k in ("x0", "x1", "y0", "y1", "z0", "z1")),
+            mode=self.mode(),
+            settings_version=self.settings_version.currentData() or "best",
+            roi=roi,
             voxel_size=voxel,
             name_setup=self.name_setup.text().strip() or "experiment",
             use_setup=self.use_setup.isChecked(),
@@ -617,6 +1080,14 @@ class SegmentationPanel(QWidget):
             multilabel=self.multilabel.isChecked(),
             aggregate_distance_factor=self.aggregate.value(),
             pcm_thickness_factor=self.pcm.value(),
+            ld_min_brightness=self.ld_min_brightness.value(),
+            ld_edge_brightness=self.ld_edge_brightness.value(),
+            ld_min_snr=self.ld_min_snr.value(),
+            min_positive_fraction=self.min_positive_fraction.value(),
+            ld_rule=self.ld_rule.currentData(),
+            live_file=live_file,
+            dead_file=dead_file,
+            skip_steps=tuple(k for k, box in self.step_boxes.items() if not box.isChecked()),
             export_vtk=self.export_vtk.isChecked(),
             export_stl=self.export_stl.isChecked(),
             export_fea=self.export_fea.isChecked(),
@@ -626,16 +1097,25 @@ class SegmentationPanel(QWidget):
         self._guard(self._run)
 
     def _run(self):
-        path = self._check_input()
-        if self._file_read != path:
+        path, dead = self._check_input()
+        if self._file_info is None or self._file_key != self._current_key():
             raise UserError("Press Read file first (the stain table needs this file's channels).")
         errors, _ = self.stain_table.validate()
         if errors:
             raise UserError("Fix the stain table first:\n" + "\n".join(errors))
-        s = self.settings(path)
-        print(f"\n=== Run: {os.path.basename(path)} -> {s.output_dir} ===")
+        roi = self._check_roi()
+        s = self.settings(self._file_info["input_file"], roi,
+                          live_file=path if dead else None, dead_file=dead)
+        print(f"\n=== Run ({MODE_LABELS[s.mode]}, settings v{s.settings_version}): "
+              f"{os.path.basename(s.input_file)} -> {s.output_dir} ===")
+        if s.skip_steps:
+            print("Skipped processing steps: " + ", ".join(
+                pipeline.PROCESSING_STEPS[k] for k in s.skip_steps))
 
         self._clear_run_layers()
+        for layer in self._preview_layers:  # the run shows the ROI itself
+            layer.visible = False
+        self.progress.setRange(0, len(pipeline.steps_for(s.mode)))
         self.progress.setValue(0)
         worker = create_worker(pipeline.run_pipeline, s, _start_thread=False)
         worker.yielded.connect(self._on_event)
@@ -664,7 +1144,8 @@ class SegmentationPanel(QWidget):
             elif isinstance(event, pipeline.Finished):
                 self.progress.setValue(self.progress.maximum())
                 minutes, seconds = divmod(int(event.seconds), 60)
-                self.status.setText(f"Done in {minutes} min {seconds} s: {event.n_cells} cells. "
+                self.status.setText(f"Done in {minutes} min {seconds} s: "
+                                    f"{event.summary or f'{event.n_cells} cells'}. "
                                     f"Results in {event.output_dir}")
                 print(f"\nDone. Results in {event.output_dir}")
         except Exception as error:  # noqa: BLE001 - a display problem must not stop the run
@@ -672,18 +1153,32 @@ class SegmentationPanel(QWidget):
 
     def _add_layer(self, event):
         if event.name in self.viewer.layers:
-            self.viewer.layers.remove(event.name)
+            old = self.viewer.layers[event.name]
+            for layers in self._groups.values():
+                if old in layers:
+                    layers.remove(old)
+            self.viewer.layers.remove(old)
         common = dict(name=event.name, scale=event.scale, visible=event.visible, blending="additive")
+        if event.translate is not None:
+            common["translate"] = event.translate
         if event.kind == "labels":
             layer = self.viewer.add_labels(event.data, **common)
         else:
-            layer = self.viewer.add_image(event.data, colormap=event.colormap or "gray", **common)
+            extra = {}
+            if event.contrast_limits is not None:
+                extra["contrast_limits"] = event.contrast_limits
+            layer = self.viewer.add_image(event.data, colormap=event.colormap or "gray",
+                                          opacity=event.opacity, **extra, **common)
         try:
             layer.units = ("um",) * len(event.scale)
         except Exception:
             pass  # older napari: no layer units
         first = not any(self._groups.values())
         self._groups.setdefault(event.group, []).append(layer)
+        if self._roi_layer is not None and self._roi_layer in self.viewer.layers:
+            # keep the ROI rectangle on top
+            self.viewer.layers.move(self.viewer.layers.index(self._roi_layer),
+                                    len(self.viewer.layers))
 
         # Show the newest processing stage only; the earlier ones stay in the
         # layer list (tick their eye to compare).
@@ -697,8 +1192,6 @@ class SegmentationPanel(QWidget):
         if first:
             self.viewer.scale_bar.visible = True
             self.viewer.reset_view()
-        elif event.group in ("ZOOMED",) and len(self._groups["ZOOMED"]) == 1:
-            self.viewer.reset_view()  # the resampled image has another voxel size
 
     def _set_group_visible(self, group, visible):
         for layer in self._groups.get(group, []):
@@ -723,10 +1216,9 @@ class UserError(Exception):
 # --------------------------------------------------------------------------
 
 def _smoke_test():
-    """Run the whole pipeline on a small synthetic image (used to check a packaged build)."""
+    """Run both pipelines on a small synthetic image (used to check a packaged build)."""
     import tempfile
 
-    import numpy as np
     import tifffile
     from scipy import ndimage as ndi
 
@@ -734,6 +1226,11 @@ def _smoke_test():
     for module in ("aicsimageio", "nd2", "readlif", "oiffile", "pyvista", "meshio", "tetgen",
                    "meshlib.mrmeshpy", "SimpleITK", "xlsxwriter", "reportlab.platypus", "cv2"):
         __import__(module)
+
+    versions = pipeline.settings_versions()
+    assert versions and versions[0]["best"], versions
+    print("Settings: " + ", ".join(f"v{v['version']}{' (best)' if v['best'] else ''}"
+                                   for v in versions))
 
     # Two channels: nuclei (bright spheres) and a cytoplasm stain around them.
     rng = np.random.default_rng(0)
@@ -755,21 +1252,46 @@ def _smoke_test():
         tifffile.imwrite(path, stack, imagej=True, resolution=(1 / 0.5, 1 / 0.5),
                          metadata={"spacing": 1.0, "unit": "um", "axes": "ZCYX"})
         info = pipeline.read_file_info(path)
-        assert len(info["channels"]) == 2, info
-        rows = nh._default_stain_rows(info["channels"])
+        channels = info["channels"]
+        assert len(channels) == 2, info
+        assert pipeline.load_preview(path).shape == (16, 128, 128, 2)
+
+        # Nuclei segmentation, whole image
+        rows = nh._default_stain_rows(channels)
         rows[0].update(marker="DAPI")
         rows[2].update(marker="ACTIN", intracellular=True)
         s = pipeline.RunSettings(input_file=path, output_dir=os.path.join(folder, "out"),
                                  stain_rows=rows, voxel_size=(0.5, 0.5, 1.0),
                                  nuclei_diameter=4.0, cell_diameter=8.0, use_setup=False)
-        events = list(pipeline.run_pipeline(s))
-        done = events[-1]
-        assert isinstance(done, pipeline.Finished), done
-        n_layers = sum(isinstance(e, pipeline.Layer) for e in events)
-        outputs = sorted(os.listdir(done.output_dir))
-        print(f"Smoke run: {done.n_cells} cells, {n_layers} layers, outputs {outputs}")
-        assert any(name.endswith("_segmentation.xlsx") for name in outputs), outputs
+        _smoke_run(s, "_segmentation.xlsx")
+
+        # LIVE/DEAD on a ROI, with two processing steps skipped
+        rows = [dict(condition="LIVE", marker="CALCEIN", channel=channels[1], color="green",
+                     localization="cytoplasmic"),
+                dict(condition="DEAD", marker="ETHD", channel=channels[0], color="red",
+                     localization="nuclear")]
+        errors, _ = nh.validate_ld_stain_rows(rows, channels)
+        assert not errors, errors
+        s = pipeline.RunSettings(input_file=path, output_dir=os.path.join(folder, "out_ld"),
+                                 stain_rows=rows, mode="ld", roi=(8, 120, 8, 120, 0, 16),
+                                 voxel_size=(0.5, 0.5, 1.0), nuclei_diameter=4.0,
+                                 cell_diameter=8.0, use_setup=False,
+                                 settings_version=versions[-1]["version"],
+                                 skip_steps=("contrast", "equalize"))
+        _smoke_run(s, "_live_dead.xlsx")
     print(f"{APP_NAME} {APP_VERSION} smoke test OK (napari {napari.__version__}).")
+
+
+def _smoke_run(s, expected_suffix):
+    events = list(pipeline.run_pipeline(s))
+    done = events[-1]
+    assert isinstance(done, pipeline.Finished), done
+    n_steps = sum(isinstance(e, pipeline.Step) for e in events)
+    assert n_steps == len(pipeline.steps_for(s.mode)), n_steps
+    n_layers = sum(isinstance(e, pipeline.Layer) for e in events)
+    outputs = sorted(os.listdir(done.output_dir))
+    print(f"Smoke run ({s.mode}): {done.summary}, {n_layers} layers, outputs {outputs}")
+    assert any(name.endswith(expected_suffix) for name in outputs), outputs
 
 
 def main():
@@ -798,7 +1320,8 @@ def main():
     sys.stdout, sys.stderr = out, err
     viewer.window.add_dock_widget(panel, name=APP_NAME, area="right")
     print(f"{APP_NAME} {APP_VERSION} (napari {napari.__version__}).\n"
-          "Choose an image, press Read file, check the stain table, then press Run.")
+          "Choose the analysis and an image, press Read file, check the stain table, "
+          "then press Run.")
     napari.run()
 
 

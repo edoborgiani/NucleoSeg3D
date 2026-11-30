@@ -36,7 +36,7 @@ Segments LIVE/DEAD-stained images and calls every cell LIVE, DEAD or UNCLASSIFIE
 
 ## Desktop app (prototype)
 
-The v1.6.41 pipeline also runs as a desktop app: one napari window with a settings panel on the right. Each processing step appears in napari as soon as it is done, so you can watch the image go through normalization, resampling, denoising, contrast, smoothing, equalization, threshold, and then the nuclei, cell bodies, PCM, marker-positive cells and aggregates. It uses the same helpers and the same validated settings as the notebook.
+Both pipelines also run as a desktop app: nuclei segmentation (v1.6.41) and LIVE/DEAD (LD v1.2.2), in one napari window with a settings panel on the right. Each processing step appears in napari as soon as it is done, so you can watch the image go through normalization, resampling, denoising, contrast, smoothing, equalization, threshold, and then the segmentation results: nuclei, cell bodies, PCM, marker-positive cells and aggregates, or the LIVE / DEAD cells. It uses the same helpers and the same validated settings as the notebooks.
 
 **Download** (no Python needed): get the archive for your system from the [Releases](../../releases) page, unzip it and start `NucleoSeg3D`. The app is not code-signed: on Windows click **More info → Run anyway**; on macOS right-click the app → **Open** the first time.
 
@@ -48,16 +48,17 @@ python -m app
 
 ### How to use the app
 
-1. **Image**: choose the file and press **Read file**. The channels and the voxel size are read from the file (type the voxel size only where the file has none). Optionally type a region of interest (0 = full range).
-2. **Stain table**: as in the notebook (Cell 5): a channel and a marker name per condition, and tick **Intracellular** / **Membrane** for the cytoplasm stains. A table saved before under the same experiment name in the output folder is loaded.
-3. **Segmentation**: nucleus and cell diameter, and the method (watershed is the validated one).
-4. **Run**. **Stop** stops after the step in progress.
+1. **Analysis**: **Nuclei segmentation** or **LIVE/DEAD**; the rest of the panel follows the choice. **Settings** lists the validated settings files with their scores on the manual ground truths; the best one (★) is chosen by default.
+2. **Image**: choose the file (LIVE/DEAD: also the DEAD image, if it is a separate file) and press **Read file**. The channels, the voxel size and the image size are read from the file (type the voxel size only where the file has none). The ROI is set to the whole image; type a smaller one, or tick **Draw the ROI on the image in napari** and drag the yellow rectangle (X and Y; type the Z range).
+3. **Stain table**: as in the notebook (Cell 5). Nuclei: a channel and a marker name per condition, tick **Intracellular** / **Membrane** for the cytoplasm stains. LIVE/DEAD: the LIVE and DEAD channels, each marker **Nuclear** or **Cytoplasmic**, and **Add LIVE stain** for a counterstain such as Hoechst. A table saved before under the same experiment name in the output folder is loaded.
+4. **Segmentation**: nucleus and cell diameter, the method (watershed is the validated one), and the **processing steps** to run (all by default; an unticked step is skipped and passes its input on unchanged, as when a notebook cell is skipped). LIVE/DEAD: the bright-signal filter and the call.
+5. **Run**. **Stop** stops after the step in progress. The results are placed over the ROI in the preview.
 
-The outputs go to the output folder (default `<image folder>/NucleoSeg3D_output/`): `<image>_segmentation.xlsx`, `<image>_histograms.xlsx`, the per-nucleus PDF, the marker intensity cloud PNG, the optional VTK/STL/FEA meshes, and `<image>_app_settings.json` (the settings of the run). The stain table and the contrast setup (`<experiment>_stain_dict.json`, `<experiment>_setup.csv`) are saved there too, so the next image of the same experiment reuses them.
+The outputs go to the output folder (default `<image folder>/NucleoSeg3D_output/`): `<image>_segmentation.xlsx` (nuclei) or `<image>_live_dead.xlsx` plus the LIVE/DEAD plots (LIVE/DEAD), `<image>_histograms.xlsx`, the per-nucleus PDF, the marker intensity cloud PNG, the optional VTK/STL/FEA meshes, and `<image>_app_settings.json` (the settings of the run). The stain table and the contrast setup (`<experiment>_stain_dict.json` or `<experiment>_ld_stain_dict.json`, `<experiment>_setup.csv`) are saved there too, so the next image of the same experiment reuses them.
 
-**Prototype limits** (compared with the notebook): the marker contrast is always the calibrated one (no napari contrast window); no interactive ROI; no batch mode; no inline plots (spatial and size distributions); no single-cell VTK export. The packaged app has no Cellpose / StarDist; run from source with `install/requirements.txt` to use them.
+**Prototype limits** (compared with the notebooks): the marker contrast is always the calibrated one (no napari contrast window); no batch mode; the plots are saved as PNG, not shown; no single-cell VTK export. The packaged app has no Cellpose / StarDist; run from source with `install/requirements.txt` to use them.
 
-**Building the app**: `.github/workflows/build-app.yml` builds it for Windows, macOS (Apple Silicon) and Linux with PyInstaller (`packaging/NucleoSeg3D.spec`), runs a smoke test (the whole pipeline on a small synthetic image), and attaches the archives to a release when a tag `v*` or `app-v*` is pushed. Locally: `python -m app --smoke-test`, then `pyinstaller packaging/NucleoSeg3D.spec --noconfirm`.
+**Building the app**: `.github/workflows/build-app.yml` builds it for Windows, macOS (Apple Silicon) and Linux with PyInstaller (`packaging/NucleoSeg3D.spec`), runs a smoke test (both pipelines on a small synthetic image), and attaches the archives to a release when a tag `v*` or `app-v*` is pushed. Locally: `python -m app --smoke-test`, then `pyinstaller packaging/NucleoSeg3D.spec --noconfirm`.
 
 ## Repository Structure
 ```

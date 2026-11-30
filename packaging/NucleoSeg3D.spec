@@ -72,6 +72,7 @@ hiddenimports += [
     "helpers.notebook_helpers",
     "helpers.notebook_setup_helpers",
     "helpers.optimal_settings",
+    "helpers.optimal_settings_ld",
     "helpers.histogram_adapt",
     "SimpleITK",
     "cv2",

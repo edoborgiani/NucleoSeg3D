@@ -1,25 +1,34 @@
-"""The NucleoSeg3D single-file pipeline (notebook v1.6.41, Cells 5-34) without Jupyter.
+"""The NucleoSeg3D single-file pipelines without Jupyter.
 
-`run_pipeline` is a generator: it runs the same helper calls as the notebook,
-in the same order and with the same validated settings, and *yields* events
-the GUI shows while the processing goes on:
+Two analyses, as in the two notebooks:
+
+- ``mode="nuclei"``: nuclei segmentation (``NucleoSeg3D_v1.6.41.ipynb``,
+  Cells 5-34): nuclei, cell bodies, PCM, marker-positive cells, aggregates;
+- ``mode="ld"``: LIVE/DEAD (``NucleoSeg3D_LD_v1.2.2.ipynb``, Cells 5-33):
+  nuclei from the nuclear markers, cell bodies from the cytoplasmic markers,
+  and a LIVE / DEAD / UNCLASSIFIED call for every cell.
+
+`run_pipeline` is a generator: it runs the same helper calls as the
+notebook, in the same order and with the same validated settings (the
+settings version chosen in the panel, by default the best-scoring one), and
+*yields* events the GUI shows while the processing goes on:
 
 - `Step`: a new step starts (for the progress bar and the status line);
 - `Layer`: an image or labels layer to add to napari (each processing stage,
-  the threshold islands, the nuclei, cells, PCM, markers, aggregates);
+  the threshold islands, the segmentation results);
 - `Finished`: the run is over (where the outputs are, how many cells).
 
 It runs in a worker thread (napari ``create_worker``); the GUI adds the
 layers on the main thread. Nothing here touches Qt or napari.
 
-Differences from the notebook (prototype):
+Differences from the notebooks (prototype):
 
 - the marker contrast is always the calibrated one (``calibrated_contrast =
   True``): the napari window to set it by hand blocks, it is not available yet;
-- the interactive ROI is not available (the ROI is typed in the panel);
-- the inline plots of Cells 24-29 are not drawn; the marker-intensity cloud
-  is saved as PNG, as in the batch mode;
-- the single-cell VTK export (Cell 32) is not available.
+- the ROI is typed in the panel or drawn on the preview in the app's own
+  napari window (not in a separate blocking window);
+- the inline plots are not drawn; they are saved as PNG next to the results;
+- the single-cell VTK export is not available.
 """
 
 from __future__ import annotations
@@ -32,6 +41,8 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 
 import numpy as np
+
+MODES = ("nuclei", "ld")
 
 
 # --------------------------------------------------------------------------
@@ -54,6 +65,9 @@ class Layer:
     group: str          # layers of one group are shown / hidden together
     colormap: str | None = None
     visible: bool = True
+    translate: tuple | None = None       # world offset (um): the ROI corner in the full image
+    opacity: float = 1.0
+    contrast_limits: tuple | None = None
 
 
 @dataclass
@@ -61,17 +75,20 @@ class Finished:
     output_dir: str
     n_cells: int
     seconds: float
+    summary: str = ""
 
 
 # --------------------------------------------------------------------------
-# Settings of one run (what the notebook asks in Cells 3-5)
+# Settings of one run (what the notebooks ask in Cells 3-5)
 # --------------------------------------------------------------------------
 
 @dataclass
 class RunSettings:
-    input_file: str
+    input_file: str                        # an image, or a LIVE/DEAD pair file (.ldpair)
     output_dir: str
-    stain_rows: list                       # the stain table (see helpers.validate_stain_rows)
+    stain_rows: list                       # the stain table of the mode
+    mode: str = "nuclei"                   # "nuclei" or "ld"
+    settings_version: str = "best"         # validated settings file ("best" or e.g. "1.6.41")
     roi: tuple = (0, 0, 0, 0, 0, 0)        # [x0, x1, y0, y1, z0, z1]; 0 = full range
     voxel_size: tuple = (None, None, None)  # (X, Y, Z) um, used only where the file has none
     name_setup: str = "experiment"
@@ -82,15 +99,38 @@ class RunSettings:
     trig_stardist: bool = False
     trig_cellpose_cyto: bool = False
     multilabel: bool = True
+    # nuclei mode
     aggregate_distance_factor: float = 0.05
     pcm_thickness_factor: float = 0.05
+    # LIVE/DEAD mode
+    ld_min_brightness: float = 0.3
+    ld_edge_brightness: float = 0.15
+    ld_min_snr: float = 5.0
+    min_positive_fraction: float = 0.2
+    ld_rule: str = "dead_priority"
+    live_file: str | None = None           # separate LIVE / DEAD images (for the report)
+    dead_file: str | None = None
+    # processing steps to skip (keys of PROCESSING_STEPS); none = validated settings
+    skip_steps: tuple = ()
+    # exports
     export_vtk: bool = False
     export_stl: bool = False
     export_fea: bool = False
     custom_settings: dict = field(default_factory=dict)
 
 
-STEPS = (
+# The optional processing steps (notebook Cells 9-14): key -> label. Each can
+# be skipped; a skipped step passes its input on unchanged.
+PROCESSING_STEPS = {
+    "normalize": "Normalize (Cell 9)",
+    "resample": "Resample to isotropic voxels (Cell 10)",
+    "denoise": "Denoise and remove haze (Cell 11)",
+    "contrast": "Contrast and gamma (Cell 12)",
+    "smooth": "Smooth (Cell 13)",
+    "equalize": "Equalize (Cell 14)",
+}
+
+STEPS_NUCLEI = (
     "Load the image",
     "Contrast and settings adapted to the image",
     "Normalize",
@@ -110,6 +150,65 @@ STEPS = (
     "3D exports",
 )
 
+STEPS_LD = (
+    "Load the image",
+    "Contrast and settings adapted to the image",
+    "Normalize",
+    "Resample to isotropic voxels",
+    "Denoise and remove haze",
+    "Contrast and gamma",
+    "Smooth",
+    "Equalize",
+    "Threshold (bright LIVE/DEAD signal only)",
+    "Segment nuclei (nuclear markers)",
+    "Segment cell bodies (cytoplasmic markers)",
+    "LIVE/DEAD call",
+    "Quantify",
+    "Reports (Excel, PDF, plots)",
+    "3D exports",
+)
+
+STEPS = STEPS_NUCLEI  # (kept for older code)
+
+
+def steps_for(mode):
+    return STEPS_LD if mode == "ld" else STEPS_NUCLEI
+
+
+def stain_table_file(name_setup, mode):
+    """The saved stain table of an experiment (as the notebooks name it)."""
+    return f"{name_setup}_ld_stain_dict.json" if mode == "ld" else f"{name_setup}_stain_dict.json"
+
+
+# --------------------------------------------------------------------------
+# Validated settings files
+# --------------------------------------------------------------------------
+
+def settings_versions():
+    """The validated settings files in ``settings/``, best first.
+
+    Returns a list of dicts: ``version``, ``mean_f1``, ``f1_50``,
+    ``n_ground_truths`` and ``best`` (the version ``'best'`` resolves to:
+    highest nuclei mean F1 on the manual ground truths)."""
+    from helpers import optimal_settings as osx
+
+    present = [v for v in osx.VERSIONS
+               if (osx.SETTINGS_DIR / f"optimal_settings_v{v}.json").exists()]
+    if not present:
+        return []
+    best = osx.best_version()
+    out = []
+    for v in present:
+        mean_f1, f1_50, n_gt = osx._validation_score(v)
+        out.append(dict(version=v, mean_f1=mean_f1, f1_50=f1_50, n_ground_truths=n_gt,
+                        best=v == best))
+    out.sort(key=lambda d: (not d["best"], [-int(p) for p in d["version"].split(".")]))
+    return out
+
+
+# --------------------------------------------------------------------------
+# Input file
+# --------------------------------------------------------------------------
 
 @contextmanager
 def voxel_size_fallback(voxel_size_xyz):
@@ -137,15 +236,27 @@ def voxel_size_fallback(voxel_size_xyz):
         nh._prompt_missing_voxel_sizes = original
 
 
-def read_file_info(input_file):
+def resolve_input(input_file, dead_file=None):
+    """The file the pipeline reads: *input_file*, or (LIVE/DEAD with a
+    separate DEAD image) a pair file ``<name>.ldpair`` written next to the
+    LIVE image, read as one image (channels 'LIVE - ...' then 'DEAD - ...')."""
+    if not dead_file:
+        return input_file
+    from helpers import notebook_helpers as nh
+    return str(nh.combine_live_dead_inputs(None, input_file, dead_file))
+
+
+def read_file_info(input_file, dead_file=None):
     """Channels, voxel size and shape of a file, without reading its pixels.
 
-    Returns a dict: ``channels`` (names, as the stain table needs them),
-    ``voxel_size`` (X, Y, Z in um; None where the file has none),
+    Returns a dict: ``input_file`` (the file to run on; a pair file for
+    separate LIVE / DEAD images), ``channels`` (names, as the stain table
+    needs them), ``voxel_size`` (X, Y, Z in um; None where the file has none),
     ``shape`` (Z, Y, X, C) and ``is_2d``.
     """
     from helpers import notebook_helpers as nh
 
+    input_file = resolve_input(input_file, dead_file)
     meta = nh.open_image_file(input_file)
     file_meta = nh.read_file_metadata(input_file, meta)
     channels = [str(c) for c in (file_meta.get("channels") or [])]
@@ -153,15 +264,29 @@ def read_file_info(input_file):
     n_c, n_z, n_y, n_x = shape[-4:]
     sizes = meta.physical_pixel_sizes
     voxel = tuple(float(v) if v else None for v in (sizes.X, sizes.Y, sizes.Z))
-    return {"channels": channels, "voxel_size": voxel, "shape": (n_z, n_y, n_x, n_c),
-            "is_2d": n_z == 1, "date": file_meta.get("date")}
+    return {"input_file": input_file, "channels": channels, "voxel_size": voxel,
+            "shape": (n_z, n_y, n_x, n_c), "is_2d": n_z == 1, "date": file_meta.get("date")}
+
+
+def load_preview(input_file):
+    """The whole image (Z, Y, X, C) for drawing the ROI: read lazily (dask)
+    when the file is large, as the notebooks' interactive ROI does."""
+    from helpers import notebook_helpers as nh
+
+    meta = nh.open_image_file(input_file)
+    data = None
+    if nh._estimate_full_image_bytes(meta) > nh._LAZY_LOAD_THRESHOLD_BYTES:
+        data = nh._lazy_image_data(meta)
+    if data is None:
+        data = meta.get_image_data("ZYXC", T=0)
+    return data
 
 
 # --------------------------------------------------------------------------
-# The pipeline
+# Shared pieces
 # --------------------------------------------------------------------------
 
-def _channel_layers(image_zyxc, stain_table, prefix, scale, group, visible=True):
+def _channel_layers(image_zyxc, stain_table, prefix, scale, group, translate, visible=True):
     """One image layer per channel, named and coloured as in the notebook viewers."""
     from helpers.notebook_helpers import _napari_colormap
 
@@ -170,7 +295,18 @@ def _channel_layers(image_zyxc, stain_table, prefix, scale, group, visible=True)
         marker = stain_table["Marker"].iloc[c]
         yield Layer("image", f"{prefix} {condition} ({marker})", image_zyxc[..., c], scale,
                     group=group, colormap=_napari_colormap(stain_table["Color"].iloc[c]),
-                    visible=visible)
+                    visible=visible, translate=translate)
+
+
+def _threshold_layers(im, stain_complete_df, scale, translate):
+    from scipy import ndimage as ndi
+
+    for c in range(im['Threshold image'].shape[3]):
+        condition = stain_complete_df.index[c]
+        marker = stain_complete_df["Marker"].iloc[c]
+        islands, _ = ndi.label(im['Threshold image'][..., c] > 0)
+        yield Layer("labels", f"Thresh islands {condition} ({marker})", islands.astype(np.int32),
+                    scale, group="THRESHOLD", translate=translate)
 
 
 def _labels(data):
@@ -178,57 +314,64 @@ def _labels(data):
     return data if np.issubdtype(data.dtype, np.integer) else data.astype(np.int32)
 
 
+def _save_figure(result, input_file, output_dir, suffix):
+    """Save a figure returned by a plotting helper as ``<file><suffix>``."""
+    import matplotlib.pyplot as plt
+    from helpers import notebook_helpers as nh
+
+    fig = result[0] if isinstance(result, tuple) else result
+    if fig is None:
+        return
+    path = nh._stem_output_path(input_file, suffix, output_dir)
+    fig.savefig(path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    print(f"Saved: {path}")
+
+
 def run_pipeline(s: RunSettings):
-    """Run the whole single-file pipeline; yields `Step`, `Layer` and `Finished`."""
+    """Run the whole single-file pipeline of ``s.mode``; yields `Step`,
+    `Layer` and `Finished`."""
     import matplotlib.pyplot as plt
 
+    if s.mode not in MODES:
+        raise ValueError(f"mode must be one of {MODES}, not {s.mode!r}")
     output_dir = os.path.abspath(s.output_dir)
     os.makedirs(output_dir, exist_ok=True)
     # The setup files (<name_setup>_setup.csv) are written to the working
-    # folder, as in the notebook: here that is the output folder.
+    # folder, as in the notebooks: here that is the output folder.
     previous_cwd = os.getcwd()
     os.chdir(output_dir)
     try:
-        yield from _run(s, os.path.abspath(s.input_file), output_dir)
+        run = _run_ld if s.mode == "ld" else _run_nuclei
+        yield from run(s, os.path.abspath(s.input_file), output_dir)
     finally:
         os.chdir(previous_cwd)
         plt.close("all")
         gc.collect()
 
 
-def _run(s, input_file, output_dir):
-    import time
+class _Steps:
+    """Numbered steps: prints the title and returns the `Step` event."""
 
-    import matplotlib.pyplot as plt
-    from scipy import ndimage as ndi
+    def __init__(self, titles):
+        self.titles = titles
+        self.n = 0
 
-    from helpers import notebook_helpers as nh
-    from helpers import optimal_settings as osx
-    from helpers.notebook_setup_helpers import resolve_stardist_flag
+    def __call__(self):
+        import matplotlib.pyplot as plt
 
-    started = time.time()
-    total = len(STEPS)
-    step_no = iter(range(1, total + 1))
-
-    def step():
-        n = next(step_no)
+        self.n += 1
         plt.close("all")  # the helpers draw a histogram per step; nothing shows them here
-        print(f"\n=== {n}/{total}. {STEPS[n - 1]} ===")
-        return Step(n, total, STEPS[n - 1])
+        total = len(self.titles)
+        print(f"\n=== {self.n}/{total}. {self.titles[self.n - 1]} ===")
+        return Step(self.n, total, self.titles[self.n - 1])
 
-    errors, _ = nh.validate_stain_rows(s.stain_rows, [r["channel"] for r in s.stain_rows])
-    if errors:
-        raise ValueError("Stain table: " + " ".join(errors))
-    stain_dict, cyto_markers, membrane_markers = nh.stain_rows_result(s.stain_rows)
-    with open(f"{s.name_setup}_stain_dict.json", "w", encoding="utf-8") as f:
-        json.dump({"rows": s.stain_rows}, f, indent=2)
-    print(f"stain_dict = {stain_dict}\ncyto_markers = {cyto_markers}\n"
-          f"membrane_markers = {membrane_markers}")
 
-    # ---- Cells 4-5: settings, image -------------------------------------
-    yield step()
-    opt = osx.load_optimal_settings(s.custom_settings, version="best")
-    trig_stardist = resolve_stardist_flag(s.trig_stardist)
+def _load(s, input_file, opt, stain_dict):
+    """Cells 5-7 of both notebooks: image (ROI), stain table. Returns what
+    the next cells need, and the scale / offset of the layers."""
+    from helpers import notebook_helpers as nh
+
     with voxel_size_fallback(s.voxel_size):
         (meta, img, r_X, r_Y, r_Z, file_meta, ROI_print,
          cyto_factor, _, zooms, used_lazy_loading) = nh.initialize_dataset(
@@ -241,15 +384,130 @@ def _run(s, input_file, output_dir):
     is_2d = img.shape[0] == 1
     print("2D image: segmentation in 2D, sizes as areas [um2], 3D exports skipped."
           if is_2d else f"3D image: {img.shape[0]} Z planes.")
-
-    # ---- Cell 7: image stack, stain table --------------------------------
     im, _, _, _, _, stain_df, _ = nh.prepare_and_preview(
         img, s.nuclei_diameter, s.cell_diameter, stain_dict, file_meta,
         napari_module=None, r_xyz=(r_X, r_Y, r_Z), show_viewer=False)
     del img
+    x0, _, y0, _, z0, _ = (int(v) for v in s.roi)
+    # The layers are placed where the ROI is in the full image (so they line
+    # up with the ROI preview).
+    translate = (0.0 if is_2d else z0 * r_Z, y0 * r_Y, x0 * r_X)
+    return dict(meta=meta, r_X=r_X, r_Y=r_Y, r_Z=r_Z, file_meta=file_meta, ROI_print=ROI_print,
+                cyto_factor=cyto_factor, zooms=zooms, used_lazy_loading=used_lazy_loading,
+                is_2d=is_2d, im=im, stain_df=stain_df, translate=translate)
+
+
+def _write_run_record(s, input_file, output_dir, opt, **extra):
+    from helpers import notebook_helpers as nh
+
+    settings_path = os.path.join(output_dir, nh._image_stem(input_file) + "_app_settings.json")
+    record = asdict(s)
+    record.update(date=datetime.now().isoformat(timespec="seconds"),
+                  settings_version_used=opt.get("_version"), **extra)
+    with open(settings_path, "w", encoding="utf-8") as f:
+        json.dump(record, f, indent=2, default=str)
+    print(f"Run settings saved at: {settings_path}")
+
+
+def _processing(s, im, stain_complete_df, opt, meta, zooms, step, correct_depth, remove_haze,
+                scale_original, translate):
+    """Cells 9-14 (both notebooks): normalize, resample, denoise + haze,
+    contrast / gamma, smooth, equalize; a layer group per stage. The steps in
+    ``s.skip_steps`` are skipped as in the notebooks (their input is passed
+    on unchanged; `complete_skipped_steps` completes the stages)."""
+    from helpers import notebook_helpers as nh
+
+    skip = set(s.skip_steps)
+    scale = scale_original  # until the image is resampled
+
+    def skipped(key):
+        if key in skip:
+            print(f"Skipped ({PROCESSING_STEPS[key]}): its input is passed on unchanged. "
+                  "Skipping departs from the validated settings.")
+            return True
+        return False
+
+    yield step()
+    if not skipped("normalize"):
+        im = correct_depth(im)
+        im = nh.run_normalize(im, stain_complete_df=stain_complete_df)
+        yield from _channel_layers(im['Normalized image'], stain_complete_df, "NORMALIZED",
+                                   scale, "NORMALIZED", translate)
+
+    yield step()
+    if not skipped("resample"):
+        im, r_zX, r_zY, r_zZ = nh.run_resample(
+            im, stain_complete_df=stain_complete_df, zoom_factors=zooms, meta=meta,
+            edge_mode=opt["resample_edge_mode"])
+        scale = (r_zZ, r_zY, r_zX)
+        print(f"Voxel size after resampling: [{r_zX:.4g}, {r_zY:.4g}, {r_zZ:.4g}] um")
+        yield from _channel_layers(im['Zoomed image'], stain_complete_df, "ZOOMED", scale,
+                                   "ZOOMED", translate)
+
+    yield step()
+    if not skipped("denoise"):
+        im = nh.run_denoise(im, stain_complete_df=stain_complete_df)
+        im = remove_haze(im, scale)
+        yield from _channel_layers(im['Denoised image'], stain_complete_df, "DENOISED", scale,
+                                   "DENOISED", translate)
+
+    yield step()
+    if not skipped("contrast"):
+        im = nh.run_contrast_gamma(im, stain_complete_df=stain_complete_df)
+        yield from _channel_layers(im['Adjusted image'], stain_complete_df, "CORRECTED", scale,
+                                   "CORRECTED", translate)
+
+    yield step()
+    if not skipped("smooth"):
+        im = nh.run_smooth(im, stain_complete_df=stain_complete_df, sigma=opt["sigma"])
+        yield from _channel_layers(im['Filtered image'], stain_complete_df, "FILTERED", scale,
+                                   "FILTERED", translate)
+
+    yield step()
+    if not skipped("equalize"):
+        im = nh.run_equalize(im, stain_complete_df=stain_complete_df,
+                             num_plateaus=opt["num_plateaus"],
+                             plateau_factor=opt["plateau_factor"])
+        yield from _channel_layers(im['Equalized image'], stain_complete_df, "EQ", scale,
+                                   "EQ", translate)
+    return im
+
+
+# --------------------------------------------------------------------------
+# Nuclei segmentation (NucleoSeg3D v1.6.41)
+# --------------------------------------------------------------------------
+
+def _run_nuclei(s, input_file, output_dir):
+    import time
+
+    import matplotlib.pyplot as plt
+
+    from helpers import notebook_helpers as nh
+    from helpers import optimal_settings as osx
+    from helpers.notebook_setup_helpers import resolve_stardist_flag
+
+    started = time.time()
+    step = _Steps(STEPS_NUCLEI)
+
+    errors, _ = nh.validate_stain_rows(s.stain_rows, [r["channel"] for r in s.stain_rows])
+    if errors:
+        raise ValueError("Stain table: " + " ".join(errors))
+    stain_dict, cyto_markers, membrane_markers = nh.stain_rows_result(s.stain_rows)
+    with open(stain_table_file(s.name_setup, "nuclei"), "w", encoding="utf-8") as f:
+        json.dump({"rows": s.stain_rows}, f, indent=2)
+    print(f"stain_dict = {stain_dict}\ncyto_markers = {cyto_markers}\n"
+          f"membrane_markers = {membrane_markers}")
+
+    # ---- Cells 4-7: settings, image, stain table ---------------------------
+    yield step()
+    opt = osx.load_optimal_settings(s.custom_settings, version=s.settings_version)
+    trig_stardist = resolve_stardist_flag(s.trig_stardist)
+    d = _load(s, input_file, opt, stain_dict)
+    im, stain_df, translate, is_2d = d["im"], d["stain_df"], d["translate"], d["is_2d"]
+    r_X, r_Y, r_Z = d["r_X"], d["r_Y"], d["r_Z"]
     scale_original = (r_Z, r_Y, r_X)
     yield from _channel_layers(im['Original image'], stain_df, "ORIGINAL", scale_original,
-                               group="ORIGINAL")
+                               "ORIGINAL", translate)
 
     # ---- Cell 8: contrast, settings adapted to the image ------------------
     yield step()
@@ -272,47 +530,17 @@ def _run(s, input_file, output_dir):
     im = nh.reset_processing_steps(im)
 
     # ---- Cells 9-14: processing --------------------------------------------
-    yield step()
-    im = osx.correct_depth(im, stain_complete_df, opt, voxel_z=r_Z)
-    im = nh.run_normalize(im, stain_complete_df=stain_complete_df)
-    yield from _channel_layers(im['Normalized image'], stain_complete_df, "NORMALIZED",
-                               scale_original, group="NORMALIZED")
-
-    yield step()
-    im, r_zX, r_zY, r_zZ = nh.run_resample(
-        im, stain_complete_df=stain_complete_df, zoom_factors=zooms, meta=meta,
-        edge_mode=opt["resample_edge_mode"])
-    scale = (r_zZ, r_zY, r_zX)
-    print(f"Voxel size after resampling: [{r_zX:.4g}, {r_zY:.4g}, {r_zZ:.4g}] um")
-    yield from _channel_layers(im['Zoomed image'], stain_complete_df, "ZOOMED", scale,
-                               group="ZOOMED")
-
-    yield step()
-    im = nh.run_denoise(im, stain_complete_df=stain_complete_df)
-    im = osx.remove_haze(im, stain_complete_df, opt, scale)
-    yield from _channel_layers(im['Denoised image'], stain_complete_df, "DENOISED", scale,
-                               group="DENOISED")
-
-    yield step()
-    im = nh.run_contrast_gamma(im, stain_complete_df=stain_complete_df)
-    yield from _channel_layers(im['Adjusted image'], stain_complete_df, "CORRECTED", scale,
-                               group="CORRECTED")
-
-    yield step()
-    im = nh.run_smooth(im, stain_complete_df=stain_complete_df, sigma=opt["sigma"])
-    yield from _channel_layers(im['Filtered image'], stain_complete_df, "FILTERED", scale,
-                               group="FILTERED")
-
-    yield step()
-    im = nh.run_equalize(im, stain_complete_df=stain_complete_df,
-                         num_plateaus=opt["num_plateaus"], plateau_factor=opt["plateau_factor"])
-    yield from _channel_layers(im['Equalized image'], stain_complete_df, "EQ", scale,
-                               group="EQ")
+    im = yield from _processing(
+        s, im, stain_complete_df, opt, d["meta"], zooms, step,
+        correct_depth=lambda im: osx.correct_depth(im, stain_complete_df, opt, voxel_z=r_Z),
+        remove_haze=lambda im, scale: osx.remove_haze(im, stain_complete_df, opt, scale),
+        scale_original=scale_original, translate=translate)
 
     # ---- Cells 15-16: threshold, histograms ----------------------------------
     yield step()
     im, zooms, r_zX, r_zY, r_zZ, skipped_steps = nh.complete_skipped_steps(
         im, zoom_factors=zooms, r_xyz=(r_X, r_Y, r_Z))
+    scale = (r_zZ, r_zY, r_zX)
     im = nh.run_threshold(
         im,
         stain_complete_df=stain_complete_df,
@@ -323,15 +551,10 @@ def _run(s, input_file, output_dir):
         global_threshold_weight=opt["global_threshold_weight"],
         sauvola_weight=opt["sauvola_weight"],
     )
-    for c in range(im['Threshold image'].shape[3]):
-        condition = stain_complete_df.index[c]
-        marker = stain_complete_df["Marker"].iloc[c]
-        islands, _ = ndi.label(im['Threshold image'][..., c] > 0)
-        yield Layer("labels", f"Thresh islands {condition} ({marker})", islands.astype(np.int32),
-                    scale, group="THRESHOLD")
+    yield from _threshold_layers(im, stain_complete_df, scale, translate)
     nh.export_channel_histograms(
         im, stain_complete_df, input_file,
-        ROI_print=ROI_print, lazy_loading_used=used_lazy_loading,
+        ROI_print=d["ROI_print"], lazy_loading_used=d["used_lazy_loading"],
         name_setup=s.name_setup,
         nuclei_diameter=nuclei_diameter, cell_diameter=s.cell_diameter,
         cyto_factor=cyto_factor, pcm_thickness_factor=s.pcm_thickness_factor,
@@ -364,7 +587,8 @@ def _run(s, input_file, output_dir):
         **osx.segmentation_settings(opt),
     )
     if 'Nuclei' in seg:
-        yield Layer("labels", "Nuclei", _labels(seg['Nuclei']), scale, group="NUCLEI")
+        yield Layer("labels", "Nuclei", _labels(seg['Nuclei']), scale, group="NUCLEI",
+                    translate=translate)
 
     yield step()
     seg, stain_complete_df = nh.segment_cytoplasm(
@@ -382,7 +606,8 @@ def _run(s, input_file, output_dir):
         **osx.cytoplasm_settings(opt),
     )
     if 'Cytoplasm' in seg:
-        yield Layer("labels", "Cell bodies", _labels(seg['Cytoplasm']), scale, group="CELLS")
+        yield Layer("labels", "Cell bodies", _labels(seg['Cytoplasm']), scale, group="CELLS",
+                    translate=translate)
 
     yield step()
     seg = nh.segment_pcm(
@@ -393,7 +618,8 @@ def _run(s, input_file, output_dir):
         pcm_thickness_factor=s.pcm_thickness_factor,
     )
     if 'PCM' in seg:
-        yield Layer("labels", "PCM", _labels(seg['PCM']), scale, group="PCM", visible=False)
+        yield Layer("labels", "PCM", _labels(seg['PCM']), scale, group="PCM", visible=False,
+                    translate=translate)
 
     yield step()
     seg = nh.assign_channel_labels(im, im_segmentation_stack=seg, stain_df=stain_df)
@@ -402,7 +628,7 @@ def _run(s, input_file, output_dir):
             continue
         marker = stain_complete_df.loc[condition, "Marker"]
         yield Layer("labels", f"{condition} ({marker}) positive", _labels(seg[condition]), scale,
-                    group="MARKERS", visible=False)
+                    group="MARKERS", visible=False, translate=translate)
 
     yield step()
     seg = nh.detect_aggregates(
@@ -410,7 +636,7 @@ def _run(s, input_file, output_dir):
         aggregate_distance_factor=s.aggregate_distance_factor)
     if 'Aggregates' in seg:
         yield Layer("labels", "Aggregates", _labels(seg['Aggregates']), scale,
-                    group="AGGREGATES", visible=False)
+                    group="AGGREGATES", visible=False, translate=translate)
 
     # ---- Cells 23-25: quantification -------------------------------------------
     yield step()
@@ -463,34 +689,307 @@ def _run(s, input_file, output_dir):
 
     # ---- Cells 30, 31, 34: 3D exports ------------------------------------------
     yield step()
+    _exports(s, seg, labels_full_df, stain_df, stain_complete_df, input_file,
+             (r_X, r_Y, r_Z), r_zxyz, zooms, output_dir, is_2d, fea_labels=seg)
+
+    _write_run_record(s, input_file, output_dir, opt, voxel_size_used=[r_X, r_Y, r_Z],
+                      nuclei_diameter_adapted=nuclei_diameter, skipped_steps=skipped_steps)
+    yield Finished(output_dir=output_dir, n_cells=int(len(labels_full_df)),
+                   seconds=time.time() - started, summary=f"{len(labels_full_df)} cells")
+
+
+def _exports(s, seg, labels_full_df, stain_df, stain_complete_df, input_file, r_xyz, r_zxyz,
+             zooms, output_dir, is_2d, fea_labels):
+    from helpers import notebook_helpers as nh
+
     if is_2d and (s.export_vtk or s.export_stl or s.export_fea):
         print("2D image: VTK, STL and FEA exports skipped (3D only).")
-    elif not (s.export_vtk or s.export_stl or s.export_fea):
+        return
+    if not (s.export_vtk or s.export_stl or s.export_fea):
         print("No 3D export selected.")
-    if s.export_vtk and not is_2d:
+        return
+    if s.export_vtk:
         nh.build_vtk_volumes(
             seg, labels_full_df=labels_full_df, stain_complete_df=stain_complete_df,
-            input_file=input_file, r_xyz=(r_X, r_Y, r_Z), zoom_factors=zooms,
+            input_file=input_file, r_xyz=r_xyz, zoom_factors=zooms,
             output_dir=output_dir, live_counter=False)
-    if s.export_stl and not is_2d:
+    if s.export_stl:
         nh.export_marker_stl(
             seg, stain_df=stain_df, stain_complete_df=stain_complete_df,
-            input_file=input_file, r_xyz=(r_X, r_Y, r_Z), zoom_factors=zooms,
+            input_file=input_file, r_xyz=r_xyz, zoom_factors=zooms,
             output_dir=output_dir)
-    if s.export_fea and not is_2d:
-        nh.export_fea_mesh(seg, input_file=input_file, r_zxyz=r_zxyz, output_dir=output_dir)
+    if s.export_fea:
+        nh.export_fea_mesh(fea_labels, input_file=input_file, r_zxyz=r_zxyz,
+                           output_dir=output_dir)
 
-    # The settings of this run, next to the results.
-    settings_path = os.path.join(output_dir, nh._image_stem(input_file) + "_app_settings.json")
-    record = asdict(s)
-    record.update(date=datetime.now().isoformat(timespec="seconds"),
-                  settings_version=opt.get("_version"),
-                  voxel_size_used=[r_X, r_Y, r_Z],
-                  nuclei_diameter_adapted=nuclei_diameter,
-                  skipped_steps=skipped_steps)
-    with open(settings_path, "w", encoding="utf-8") as f:
-        json.dump(record, f, indent=2, default=str)
-    print(f"Run settings saved at: {settings_path}")
 
-    yield Finished(output_dir=output_dir, n_cells=int(len(labels_full_df)),
-                   seconds=time.time() - started)
+# --------------------------------------------------------------------------
+# LIVE/DEAD (NucleoSeg3D LD v1.2.2)
+# --------------------------------------------------------------------------
+
+def _run_ld(s, input_file, output_dir):
+    import time
+
+    import matplotlib.pyplot as plt
+
+    from helpers import notebook_helpers as nh
+    from helpers import optimal_settings_ld as osld
+    from helpers.notebook_setup_helpers import resolve_stardist_flag
+
+    started = time.time()
+    step = _Steps(STEPS_LD)
+
+    errors, _ = nh.validate_ld_stain_rows(s.stain_rows, [r["channel"] for r in s.stain_rows])
+    if errors:
+        raise ValueError("Stain table: " + " ".join(errors))
+    stain_dict, localization = nh.ld_stain_rows_result(s.stain_rows)
+    nuclear_conditions = [c for c, loc in localization.items() if loc == 'nuclear']
+    with open(stain_table_file(s.name_setup, "ld"), "w", encoding="utf-8") as f:
+        json.dump({"rows": s.stain_rows}, f, indent=2)
+    print(f"stain_dict = {stain_dict}\nlocalization = {localization}\n"
+          f"nuclear markers (nuclei segmentation) = {nuclear_conditions}")
+
+    # ---- Cells 4-7: settings, image, stain table ---------------------------
+    yield step()
+    opt = osld.load_ld_settings(s.custom_settings, version=s.settings_version)
+    trig_stardist = resolve_stardist_flag(s.trig_stardist)
+    d = _load(s, input_file, opt, stain_dict)
+    im, stain_df, translate, is_2d = d["im"], d["stain_df"], d["translate"], d["is_2d"]
+    r_X, r_Y, r_Z = d["r_X"], d["r_Y"], d["r_Z"]
+    scale_original = (r_Z, r_Y, r_X)
+    yield from _channel_layers(im['Original image'], stain_df, "ORIGINAL", scale_original,
+                               "ORIGINAL", translate)
+
+    # ---- Cell 8: contrast, settings adapted to the image ------------------
+    yield step()
+    stain_df, stain_complete_df, original_stain_complete_df = nh.prepare_stain_settings(
+        im['Original image'],
+        stain_df=stain_df,
+        name_setup=s.name_setup,
+        use_setup=s.use_setup,
+        calibrated_contrast=True,
+        suggest_contrast=opt.get("suggest_contrast", False),
+        r_xyz=(r_X, r_Y, r_Z),
+    )
+    osld.set_nuclear_contrast(im['Original image'], stain_complete_df,
+                              original_stain_complete_df, opt, nuclear_conditions)
+    osld.adapt_to_histograms(im['Original image'], stain_complete_df, opt, nuclear_conditions)
+    print(stain_complete_df.to_string())
+    nuclei_diameter, zooms, adapt_changes = osld.adapt_to_image(
+        im['Original image'], stain_complete_df, (r_Z, r_Y, r_X),
+        s.nuclei_diameter, opt, nuclear_conditions, is_2d=is_2d)
+    im = nh.reset_processing_steps(im)
+
+    # ---- Cells 9-14: processing --------------------------------------------
+    im = yield from _processing(
+        s, im, stain_complete_df, opt, d["meta"], zooms, step,
+        correct_depth=lambda im: osld.correct_depth(im, stain_complete_df, opt,
+                                                    nuclear_conditions, voxel_z=r_Z),
+        remove_haze=lambda im, scale: osld.remove_haze(im, stain_complete_df, opt, scale,
+                                                       nuclear_conditions),
+        scale_original=scale_original, translate=translate)
+
+    # ---- Cells 15-16: threshold (bright signal only), histograms --------------
+    yield step()
+    im, zooms, r_zX, r_zY, r_zZ, skipped_steps = nh.complete_skipped_steps(
+        im, zoom_factors=zooms, r_xyz=(r_X, r_Y, r_Z))
+    scale = (r_zZ, r_zY, r_zX)
+    r_zxyz = (r_zX, r_zY, r_zZ)
+    im = nh.run_threshold(
+        im,
+        stain_complete_df=stain_complete_df,
+        nuclei_diameter=nuclei_diameter,
+        cell_diameter=s.cell_diameter,
+        r_zX=r_zX, r_zY=r_zY, r_zZ=r_zZ,
+        threshold_method=opt["threshold_method"],
+        global_threshold_weight=opt["global_threshold_weight"],
+        sauvola_weight=opt["sauvola_weight"],
+        nuclear_conditions=nuclear_conditions,
+    )
+    im = nh.ld_binary_threshold(
+        im, stain_complete_df, nuclei_diameter, r_zxyz,
+        nuclear_conditions=nuclear_conditions,
+        min_brightness=s.ld_min_brightness,
+        edge_brightness=s.ld_edge_brightness,
+        min_snr=s.ld_min_snr,
+    )
+    yield from _threshold_layers(im, stain_complete_df, scale, translate)
+    ld_settings = {
+        'Input LIVE file': s.live_file or '(stacked image)',
+        'Input DEAD file': s.dead_file or '(stacked image)',
+        'Localization': localization,
+        'Nuclei diameter (um)': nuclei_diameter,
+        'Cell diameter (um)': s.cell_diameter,
+        'Use Cellpose (nuclei)': s.trig_cellpose,
+        'Use StarDist (nuclei)': trig_stardist,
+        'Use Cellpose (cell bodies)': s.trig_cellpose_cyto,
+        'LD min brightness': s.ld_min_brightness,
+        'LD edge brightness': s.ld_edge_brightness,
+        'LD min SNR': s.ld_min_snr,
+        'Min positive fraction': s.min_positive_fraction,
+        'LIVE/DEAD rule': s.ld_rule,
+        'Skipped processing steps': '; '.join(skipped_steps) or 'none',
+        'Run from': 'NucleoSeg3D desktop app',
+        **osld.settings_for_report(opt, adapt_changes),
+    }
+    nh.export_channel_histograms(
+        im, stain_complete_df, input_file,
+        ROI_print=d["ROI_print"], lazy_loading_used=d["used_lazy_loading"],
+        name_setup=s.name_setup,
+        nuclei_diameter=nuclei_diameter, cell_diameter=s.cell_diameter,
+        zoom_factors=zooms, scale_factor=opt["scale_factor"],
+        trig_cellpose=s.trig_cellpose, trig_stardist=trig_stardist,
+        trig_cellpose_cyto=s.trig_cellpose_cyto,
+        multilabel=s.multilabel,
+        sigma=opt["sigma"], num_plateaus=opt["num_plateaus"],
+        plateau_factor=opt["plateau_factor"], threshold_method=opt["threshold_method"],
+        global_threshold_weight=opt["global_threshold_weight"],
+        sauvola_weight=opt["sauvola_weight"],
+        nuclei_split_config=opt["nuclei_split_config"],
+        aggregate_distance_factor=None,  # no aggregates / PCM in the LIVE/DEAD analysis
+        output_dir=output_dir,
+        extra_params=ld_settings,
+    )
+
+    # ---- Cells 17-19: segmentation, LIVE/DEAD call -------------------------------
+    yield step()
+    seg = nh.segment_ld_nuclei(
+        im,
+        stain_df=stain_df,
+        localization=localization,
+        r_zxyz=r_zxyz,
+        nuclei_diameter=nuclei_diameter,
+        trig_stardist=trig_stardist,
+        trig_cellpose=s.trig_cellpose,
+        **osld.nuclei_settings(opt),
+    )
+    yield Layer("labels", "Nuclei", _labels(seg['Nuclei']), scale, group="NUCLEI",
+                translate=translate)
+
+    yield step()
+    seg, stain_complete_df = nh.segment_ld_cells(
+        im,
+        im_segmentation_stack=seg,
+        stain_df=stain_df,
+        stain_complete_df=stain_complete_df,
+        localization=localization,
+        r_zxyz=r_zxyz,
+        nuclei_diameter=nuclei_diameter,
+        cell_diameter=s.cell_diameter,
+        trig_cellpose_cyto=s.trig_cellpose_cyto,
+        **osld.cell_body_settings(opt),
+    )
+    stained = seg.get('Nuclei (stained)')
+    if stained is not None:
+        yield Layer("labels", "Nuclei", _labels(stained), scale, group="NUCLEI",
+                    translate=translate)
+        estimated = np.where(stained > 0, 0, seg['Nuclei']).astype(np.int32)
+        if np.any(estimated):
+            yield Layer("labels", "Nuclei (estimated)", estimated, scale, group="NUCLEI",
+                        visible=False, translate=translate)
+    yield Layer("labels", "Cells", _labels(seg['Cytoplasm']), scale, group="CELLS",
+                translate=translate)
+
+    yield step()
+    seg, ld_cells_df = nh.classify_live_dead(
+        im,
+        im_segmentation_stack=seg,
+        stain_df=stain_df,
+        localization=localization,
+        r_zxyz=r_zxyz,
+        min_positive_fraction=s.min_positive_fraction,
+        ld_rule=s.ld_rule,
+    )
+    status = seg.get('Status')
+    if status is not None:
+        for value, name, colormap in ((1, 'LIVE', 'green'), (2, 'DEAD', 'red'),
+                                      (3, nh.LD_UNCLASSIFIED, 'gray')):
+            if value == 3 and not np.any(status == 3):
+                continue
+            yield Layer("image", f"{name} cells (call)", (status == value).astype(np.uint8),
+                        scale, group="CALL", colormap=colormap, opacity=0.5,
+                        contrast_limits=(0, 1), translate=translate)
+
+    # ---- Cells 21-23: quantification ---------------------------------------------
+    yield step()
+    nh.set_notebook_context(stain_df=stain_df, stain_complete_df=stain_complete_df)
+    percell_mean_df, percell_std_df = nh.compute_percell_marker_intensity_df(
+        seg, im, stain_complete_df=stain_complete_df)
+    nh.build_labels_df(
+        seg, im,
+        stain_complete_df=stain_complete_df,
+        stain_df=stain_df,
+        r_zX=r_zX, r_zY=r_zY, r_zZ=r_zZ,
+        zooms=zooms,
+        multilabel=s.multilabel,
+        percell_mean_df=percell_mean_df,
+        percell_std_df=percell_std_df,
+        is_2d=is_2d,
+    )
+    nh.print_ld_summary(ld_cells_df, stain_df=stain_df)
+    labels_full_df = nh.build_full_labels_df(
+        seg, im,
+        stain_complete_df=stain_complete_df,
+        r_zX=r_zX, r_zY=r_zY, r_zZ=r_zZ,
+        zooms=zooms,
+        percell_mean_df=percell_mean_df,
+        percell_std_df=percell_std_df,
+        is_2d=is_2d,
+    )
+
+    # ---- Cells 24-28, 32: reports ------------------------------------------------
+    yield step()
+    nh.build_histogram_report(
+        seg, im,
+        stain_df=stain_df,
+        stain_complete_df=stain_complete_df,
+        input_file=input_file,
+        output_dir=output_dir,
+        keep_png=False,
+        show_plot=False,
+    )
+    for plot, suffix in (
+            (lambda: nh.plot_ld_spatial_distributions(
+                ld_cells_df, stain_complete_df=stain_complete_df,
+                volume_shape=im['Filtered image'].shape, r_zxyz=r_zxyz), "_ld_spatial.png"),
+            (lambda: nh.plot_ld_size_distributions(
+                ld_cells_df, stain_complete_df=stain_complete_df), "_ld_sizes.png")):
+        try:
+            _save_figure(plot(), input_file, output_dir, suffix)
+        except Exception as error:  # a plot must not stop the run
+            print(f"Plot {suffix} not saved: {error}")
+    nh.plot_live_dead_classification(ld_cells_df, stain_complete_df=stain_complete_df,
+                                     input_file=input_file, output_dir=output_dir, show=False)
+    plt.close("all")
+    nh.plot_marker_intensity_clouds(
+        percell_mean_df,
+        stain_complete_df=stain_complete_df,
+        im_segmentation_stack=seg,
+        r_xyz=r_zxyz,
+        stain_df=stain_df,
+        input_file=input_file,
+        output_dir=output_dir,
+        show=False,
+        is_2d=is_2d,
+    )
+    plt.close("all")
+    nh.export_live_dead_to_excel(input_file, original_stain_complete_df, ld_cells_df,
+                                 parameters=ld_settings, output_dir=output_dir)
+
+    # ---- Cells 29, 30, 33: 3D exports ------------------------------------------
+    yield step()
+    # FEA: the whole cells (many nuclei are estimated), as in the LD notebook
+    _exports(s, seg, labels_full_df, stain_df, stain_complete_df, input_file,
+             (r_X, r_Y, r_Z), r_zxyz, zooms, output_dir, is_2d,
+             fea_labels={'Nuclei': seg['Cytoplasm']})
+
+    counts = ld_cells_df['Status'].value_counts() if len(ld_cells_df) else {}
+    n_live, n_dead = int(counts.get('LIVE', 0)), int(counts.get('DEAD', 0))
+    viability = f"{100.0 * n_live / (n_live + n_dead):.1f} %" if n_live + n_dead else "n/a"
+    _write_run_record(s, input_file, output_dir, opt, voxel_size_used=[r_X, r_Y, r_Z],
+                      nuclei_diameter_adapted=nuclei_diameter, skipped_steps=skipped_steps,
+                      live_cells=n_live, dead_cells=n_dead)
+    yield Finished(output_dir=output_dir, n_cells=int(len(ld_cells_df)),
+                   seconds=time.time() - started,
+                   summary=f"{len(ld_cells_df)} cells: {n_live} LIVE, {n_dead} DEAD, "
+                           f"viability {viability}")

@@ -133,6 +133,10 @@ __all__ = [
     "load_saved_stain_rows",
     "validate_stain_rows",
     "stain_rows_result",
+    "load_saved_ld_stain_rows",
+    "new_ld_stain_row",
+    "validate_ld_stain_rows",
+    "ld_stain_rows_result",
     "run_batch_folder",
     # Splitting improvements (LD v1.2.1, nuclei v1.6.3)
     "apply_split_gamma",
@@ -12639,6 +12643,129 @@ def _default_ld_stain_rows(channels):
     return rows
 
 
+# The LIVE/DEAD stain-table logic shared by the notebook editor (ipywidgets,
+# `LDStainDictEditor`) and the desktop app (Qt, app/gui.py). A row is
+# ``dict(condition, marker, channel, color, localization)``; 'channel' is a
+# channel name of the file or 'no' (condition not used).
+
+def load_saved_ld_stain_rows(save_path, channels):
+    """Rows of a saved LIVE/DEAD stain table (``<name_setup>_ld_stain_dict.json``),
+    or ``(None, [])`` if there is none. LIVE and DEAD always come first; a
+    saved channel missing from *channels* is set to 'no' and noted.
+
+    Returns ``(rows, notes)``."""
+    if not save_path or not os.path.exists(save_path):
+        return None, []
+    try:
+        with open(save_path, encoding="utf-8") as f:
+            rows = json.load(f)["rows"]
+    except Exception as exc:
+        print(f"[LIVE/DEAD stain table] Could not read {save_path} ({exc}); "
+              f"starting from a new table.")
+        return None, []
+    channels = [str(c) for c in (channels or [])]
+    saved = {r.get("condition"): r for r in rows}
+    defaults = {r["condition"]: r for r in _default_ld_stain_rows(channels)}
+    rows = ([dict(saved.get(c, defaults[c])) for c in _LD_FIXED_CONDITIONS]
+            + [dict(r) for r in rows if r.get("condition") not in _LD_FIXED_CONDITIONS])
+    notes = []
+    for row in rows:
+        channel = row.get("channel", _STAIN_NO_CHANNEL)
+        if channel != _STAIN_NO_CHANNEL and channel not in channels:
+            notes.append(f"{row.get('condition')}: saved channel '{channel}' is not in "
+                         f"this file -- set to 'no'.")
+            row["channel"] = _STAIN_NO_CHANNEL
+        if row.get("localization") not in LD_LOCALIZATIONS:
+            row["localization"] = _guess_ld_localization(channel, row.get("condition", ""))
+    print(f"Stain table loaded from {save_path}"
+          + ("" if not notes else " (needs review, see below)."))
+    return rows, notes
+
+
+def new_ld_stain_row(rows, channels, role=None):
+    """A new row for a LIVE/DEAD stain table that already holds *rows*:
+    ``role`` 'LIVE' / 'DEAD' adds LIVE_<n> / DEAD_<n> (another marker of the
+    call), None adds STAIN_<n> (quantified, not in the call). It takes the
+    first channel not used yet, with its guessed color and localization."""
+    taken = {r["condition"] for r in rows}
+    used = {r["channel"] for r in rows}
+    free = [c for c in channels if c not in used]
+    if role:
+        n = 2
+        while f"{role}_{n}" in taken:
+            n += 1
+        channel = free[0] if free else _STAIN_NO_CHANNEL
+        return dict(condition=f"{role}_{n}", marker="", channel=channel,
+                    color=_guess_channel_color(channel, n + 1),
+                    localization=_guess_ld_localization(channel, ""))
+    n = 1
+    while f"STAIN_{n}" in taken:
+        n += 1
+    if free:
+        return dict(condition=f"STAIN_{n}", marker="", channel=free[0],
+                    color=_guess_channel_color(free[0], n + 1),
+                    localization=_guess_ld_localization(free[0], ""))
+    return dict(condition=f"STAIN_{n}", marker="", channel=_STAIN_NO_CHANNEL,
+                color=STAIN_COLORS[n % len(STAIN_COLORS)], localization="nuclear")
+
+
+def validate_ld_stain_rows(rows, channels, notes=()):
+    """Check a LIVE/DEAD stain table. Returns ``(errors, notes)``: the table
+    can be used only without errors; the notes are for information."""
+    errors, notes = [], list(notes)
+    names = [r["condition"] for r in rows]
+    if "" in names:
+        errors.append("Every stain needs a condition name.")
+    dup_names = sorted({n for n in names if n and names.count(n) > 1})
+    if dup_names:
+        errors.append(f"Condition name used more than once: {dup_names}")
+    used = [r for r in rows if r["channel"] != _STAIN_NO_CHANNEL]
+    for r in used:
+        if not r["marker"]:
+            errors.append(f"{r['condition'] or '(unnamed)'}: type a marker name.")
+    used_channels = [r["channel"] for r in used]
+    dup_channels = sorted({c for c in used_channels if used_channels.count(c) > 1})
+    if dup_channels:
+        errors.append(f"Channel assigned to more than one condition: {dup_channels}")
+    markers = [r["marker"].upper() for r in used if r["marker"]]
+    dup_markers = sorted({m for m in markers if markers.count(m) > 1})
+    if dup_markers:
+        errors.append(f"Marker name used more than once: {dup_markers}")
+
+    # v1.2.2: LIVE_<n> / DEAD_<n> rows count as LIVE / DEAD markers
+    live_used = any(ld_role(r["condition"]) == "LIVE" for r in used)
+    dead_used = any(ld_role(r["condition"]) == "DEAD" for r in used)
+    if not (live_used or dead_used):
+        errors.append("Assign a channel to LIVE and/or DEAD: the live/dead call "
+                      "needs at least one of them.")
+    elif not dead_used:
+        notes.append("No DEAD channel: cells that are not LIVE-positive are called DEAD.")
+    elif not live_used:
+        notes.append("No LIVE channel: cells that are not DEAD-positive are called LIVE.")
+    else:
+        notes.append("Cells positive for no LIVE and no DEAD marker are UNCLASSIFIED "
+                     "(left out of the viability). A counterstain that should make a cell "
+                     "LIVE (e.g. Hoechst) goes in with 'Add LIVE stain'.")
+    if used and not any(r["localization"] == "nuclear" for r in used):
+        notes.append("No nuclear marker: each cell's nucleus is estimated as a "
+                     "nucleus-sized sphere at the centre of its cell body.")
+    if used and not any(r["localization"] == "cytoplasmic" for r in used):
+        notes.append("No cytoplasmic marker: each cell is its stained nucleus.")
+    unused = [c for c in channels if c not in used_channels]
+    if unused:
+        notes.append(f"Channel(s) not used (dropped from the analysis): {unused}")
+    return errors, notes
+
+
+def ld_stain_rows_result(rows):
+    """``(stain_dict, localization)`` of a LIVE/DEAD stain table:
+    ``{condition: [marker, channel, color]}`` and
+    ``{condition: 'nuclear' | 'cytoplasmic'}`` for every used condition."""
+    used = [r for r in rows if r["channel"] != _STAIN_NO_CHANNEL]
+    return ({r["condition"]: [r["marker"], r["channel"], r["color"]] for r in used},
+            {r["condition"]: r["localization"] for r in used})
+
+
 class LDStainDictEditor:
     """Interactive LIVE/DEAD stain table (ipywidgets), the LD counterpart of
     :class:`StainDictEditor`.
@@ -12720,59 +12847,14 @@ class LDStainDictEditor:
 
     # -- saved table --------------------------------------------------------
     def _load_saved(self):
-        if not self.save_path or not os.path.exists(self.save_path):
-            return None
-        try:
-            with open(self.save_path, encoding="utf-8") as f:
-                rows = json.load(f)["rows"]
-        except Exception as exc:
-            print(f"[LDStainDictEditor] Could not read {self.save_path} ({exc}); "
-                  f"starting from a new table.")
-            return None
-        # LIVE and DEAD always come first, even if missing from the file.
-        saved = {r.get("condition"): r for r in rows}
-        defaults = {r["condition"]: r for r in _default_ld_stain_rows(self.channels)}
-        rows = ([dict(saved.get(c, defaults[c])) for c in _LD_FIXED_CONDITIONS]
-                + [dict(r) for r in rows if r.get("condition") not in _LD_FIXED_CONDITIONS])
-        for row in rows:
-            channel = row.get("channel", _STAIN_NO_CHANNEL)
-            if channel != _STAIN_NO_CHANNEL and channel not in self.channels:
-                self._load_notes.append(
-                    f"{row.get('condition')}: saved channel '{channel}' is not in "
-                    f"this file -- set to 'no'.")
-                row["channel"] = _STAIN_NO_CHANNEL
-            if row.get("localization") not in LD_LOCALIZATIONS:
-                row["localization"] = _guess_ld_localization(channel, row.get("condition", ""))
-        print(f"Stain table loaded from {self.save_path}"
-              + ("" if not self._load_notes else " (needs review, see below)."))
+        rows, self._load_notes = load_saved_ld_stain_rows(self.save_path, self.channels)
         return rows
 
     # -- rows ---------------------------------------------------------------
     def _new_stain_row(self, role=None):
-        taken = {r["condition"] for r in self._values()}
-        if role:  # v1.2.2: LIVE_2, DEAD_2, ... (extra markers of the call)
-            n = 2
-            while f"{role}_{n}" in taken:
-                n += 1
-            used = {r["channel"] for r in self._values()}
-            free = [c for c in self.channels if c not in used]
-            channel = free[0] if free else _STAIN_NO_CHANNEL
-            return dict(condition=f"{role}_{n}", marker="", channel=channel,
-                        color=_guess_channel_color(channel, n + 1),
-                        localization=_guess_ld_localization(channel, ""))
-        n = 1
-        while f"STAIN_{n}" in taken:
-            n += 1
-        # v1.2.2: the first channel not used yet, with its guessed color and
-        # localization (e.g. a Hoechst / DAPI channel -> nuclear, blue).
-        used = {r["channel"] for r in self._values()}
-        free = [c for c in self.channels if c not in used]
-        if free:
-            return dict(condition=f"STAIN_{n}", marker="", channel=free[0],
-                        color=_guess_channel_color(free[0], n + 1),
-                        localization=_guess_ld_localization(free[0], ""))
-        return dict(condition=f"STAIN_{n}", marker="", channel=_STAIN_NO_CHANNEL,
-                    color=STAIN_COLORS[n % len(STAIN_COLORS)], localization="nuclear")
+        # v1.2.2: LIVE_2, DEAD_2, ... (extra markers of the call) or STAIN_<n>,
+        # on the first channel not used yet (e.g. Hoechst / DAPI -> nuclear, blue)
+        return new_ld_stain_row(self._values(), self.channels, role)
 
     def _add_row(self, row, render=True):
         w = self._w
@@ -12837,50 +12919,7 @@ class LDStainDictEditor:
 
     # -- validation / status ------------------------------------------------
     def _validate(self):
-        rows = self._values()
-        errors, notes = [], list(self._load_notes)
-        names = [r["condition"] for r in rows]
-        if "" in names:
-            errors.append("Every stain needs a condition name.")
-        dup_names = sorted({n for n in names if n and names.count(n) > 1})
-        if dup_names:
-            errors.append(f"Condition name used more than once: {dup_names}")
-        used = [r for r in rows if r["channel"] != _STAIN_NO_CHANNEL]
-        for r in used:
-            if not r["marker"]:
-                errors.append(f"{r['condition'] or '(unnamed)'}: type a marker name.")
-        used_channels = [r["channel"] for r in used]
-        dup_channels = sorted({c for c in used_channels if used_channels.count(c) > 1})
-        if dup_channels:
-            errors.append(f"Channel assigned to more than one condition: {dup_channels}")
-        markers = [r["marker"].upper() for r in used if r["marker"]]
-        dup_markers = sorted({m for m in markers if markers.count(m) > 1})
-        if dup_markers:
-            errors.append(f"Marker name used more than once: {dup_markers}")
-
-        # v1.2.2: LIVE_<n> / DEAD_<n> rows count as LIVE / DEAD markers
-        live_used = any(ld_role(r["condition"]) == "LIVE" for r in used)
-        dead_used = any(ld_role(r["condition"]) == "DEAD" for r in used)
-        if not (live_used or dead_used):
-            errors.append("Assign a channel to LIVE and/or DEAD: the live/dead call "
-                          "needs at least one of them.")
-        elif not dead_used:
-            notes.append("No DEAD channel: cells that are not LIVE-positive are called DEAD.")
-        elif not live_used:
-            notes.append("No LIVE channel: cells that are not DEAD-positive are called LIVE.")
-        else:
-            notes.append("Cells positive for no LIVE and no DEAD marker are UNCLASSIFIED "
-                         "(left out of the viability). A counterstain that should make a cell "
-                         "LIVE (e.g. Hoechst) goes in with 'Add LIVE stain'.")
-        if used and not any(r["localization"] == "nuclear" for r in used):
-            notes.append("No nuclear marker: each cell's nucleus is estimated as a "
-                         "nucleus-sized sphere at the centre of its cell body.")
-        if used and not any(r["localization"] == "cytoplasmic" for r in used):
-            notes.append("No cytoplasmic marker: each cell is its stained nucleus.")
-        unused = [c for c in self.channels if c not in used_channels]
-        if unused:
-            notes.append(f"Channel(s) not used (dropped from the analysis): {unused}")
-        return errors, notes
+        return validate_ld_stain_rows(self._values(), self.channels, self._load_notes)
 
     def _on_change(self, _change=None):
         self._confirmed = False
@@ -12924,14 +12963,12 @@ class LDStainDictEditor:
     @property
     def stain_dict(self):
         """``{condition: [marker, channel, color]}`` for every used condition."""
-        return {r["condition"]: [r["marker"], r["channel"], r["color"]]
-                for r in self._values() if r["channel"] != _STAIN_NO_CHANNEL}
+        return ld_stain_rows_result(self._values())[0]
 
     @property
     def localization(self):
         """``{condition: 'nuclear' | 'cytoplasmic'}`` for every used condition."""
-        return {r["condition"]: r["localization"]
-                for r in self._values() if r["channel"] != _STAIN_NO_CHANNEL}
+        return ld_stain_rows_result(self._values())[1]
 
     def result(self):
         """Return ``(stain_dict, localization)``; raise StainTableNotConfirmed
