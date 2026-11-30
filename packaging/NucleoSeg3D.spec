@@ -25,7 +25,8 @@ for package in (
     "magicgui", "superqt", "app_model", "npe2", "in_n_out", "psygnal",
     "pydantic_extra_types", "pint", "pyconify",
     # image readers (aicsimageio picks its readers by import at run time)
-    "aicsimageio", "ome_types", "xsdata", "nd2", "nd2reader", "readlif", "aicspylibczi",
+    "aicsimageio", "ome_types", "xsdata", "xsdata_pydantic_basemodel",
+    "nd2", "nd2reader", "readlif", "aicspylibczi",
     "oiffile", "tifffile", "imagecodecs", "dask",
     # meshing / reports
     "pyvista", "meshlib", "tetgen", "meshio", "reportlab", "xlsxwriter",
@@ -46,6 +47,20 @@ for distribution in ("napari", "aicsimageio", "ome-types", "dask", "tifffile", "
         datas += copy_metadata(distribution, recursive=distribution == "napari")
     except Exception as error:
         print(f"[spec] no metadata for {distribution}: {error}")
+
+# xsdata (used by ome_types, used by aicsimageio) loads its plugins from entry
+# points at import time: bundle every module registered there, or the app
+# fails with "No module named 'xsdata_pydantic_basemodel.hooks'".
+from importlib.metadata import entry_points
+
+for entry_point in entry_points():
+    if entry_point.group.startswith("xsdata"):
+        hiddenimports.append(entry_point.module)
+        if entry_point.dist is not None:
+            try:
+                datas += copy_metadata(entry_point.dist.name)
+            except Exception as error:
+                print(f"[spec] no metadata for {entry_point.dist.name}: {error}")
 
 # The validated segmentation settings: helpers/optimal_settings.py reads
 # them from <bundle>/settings/.
