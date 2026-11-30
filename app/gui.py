@@ -908,12 +908,15 @@ class SegmentationPanel(QWidget):
         if not versions:
             self.settings_version.addItem("best", {"version": "best", "path": None})
             return
-        for v in versions:
-            label = (f"v{v['version']}" + ("  ★ best" if v["best"] else "")
-                     + f"  (mean F1 {v['mean_f1']:.2f}, F1@0.5 {v['f1_50']:.2f}, "
-                       f"{v['n_ground_truths']} ground truths)"
-                     + ("  [added]" if v["source"] == "added" else ""))
+        for i, v in enumerate(versions):
+            label = (f"v{v['version']}" + (" ★" if v["best"] else "")
+                     + (" [added]" if v["source"] == "added" else ""))
             self.settings_version.addItem(label, v)
+            self.settings_version.setItemData(
+                i, (("Best: " if v["best"] else "")
+                    + f"nuclei mean F1 {v['mean_f1']:.2f}, F1@0.5 {v['f1_50']:.2f} on "
+                      f"{v['n_ground_truths']} manual ground truths\n{v['path']}"),
+                Qt.ToolTipRole)
         # The best one is listed first and chosen; a version picked by hand
         # (not the best) stays chosen when the list is reloaded.
         index = 0
@@ -1433,6 +1436,25 @@ class SegmentationPanel(QWidget):
             self._set_group_visible("THRESHOLD", False)
         if first:
             self.viewer.scale_bar.visible = True
+            self._fit_view([layer])
+
+    def _fit_view(self, layers):
+        """Zoom onto *layers* (the ROI) so they fill the canvas. napari's
+        reset_view would fit every layer, including the hidden whole-image
+        preview, leaving the ROI small in a large empty view."""
+        try:
+            bounds = np.array([np.asarray(l.extent.world, dtype=float) for l in layers])
+            lo, hi = bounds[:, 0, :].min(axis=0), bounds[:, 1, :].max(axis=0)
+            center, size = (lo + hi) / 2, np.maximum(hi - lo, 1e-9)
+            displayed = list(self.viewer.dims.displayed)
+            if self.viewer.dims.ndisplay == 2 and len(center) > 2:
+                self.viewer.dims.set_point(0, center[0])  # the middle slice of the ROI
+            self.viewer.camera.center = tuple(center[displayed])
+            canvas = np.asarray(getattr(self.viewer, "_canvas_size", None) or (600, 800),
+                                dtype=float)
+            self.viewer.camera.zoom = 0.95 * float(np.min(canvas / size[displayed[-2:]]))
+        except Exception as error:  # noqa: BLE001 - fall back on napari's own fit
+            print(f"(view fitted to all layers: {error})")
             self.viewer.reset_view()
 
     def _set_group_visible(self, group, visible):
