@@ -76,6 +76,16 @@ class Layer:
 
 
 @dataclass
+class Result:
+    """Results for the Results window, sent as soon as they are known.
+    ``values`` (``{name: value}``) are added to the section ``section``;
+    ``table`` (a DataFrame) replaces it."""
+    section: str
+    values: dict | None = None
+    table: object = None
+
+
+@dataclass
 class ContrastRequest:
     """The run waits for the contrast / gamma of every channel (hand-set
     contrast). ``channels``: one dict per channel, in the order of the stain
@@ -381,6 +391,106 @@ def _labels(data):
     return data if np.issubdtype(data.dtype, np.integer) else data.astype(np.int32)
 
 
+def _n_labels(labels):
+    """Number of objects in a label image."""
+    labels = np.asarray(labels)
+    return int(np.unique(labels[labels > 0]).size) if labels.size else 0
+
+
+def _percent(n, total):
+    return f"{n}  ({100.0 * n / total:.1f} %)" if total else str(n)
+
+
+def _mean_sd(values):
+    """``(mean, sd)`` of a per-cell value list (NaN if there is none)."""
+    try:
+        arr = np.asarray(values, dtype=float).ravel()
+        arr = arr[~np.isnan(arr)]
+    except (TypeError, ValueError):
+        return np.nan, np.nan
+    return (float(arr.mean()), float(arr.std())) if arr.size else (np.nan, np.nan)
+
+
+def _settings_result(s, opt, nuclei_diameter, mode_label):
+    values = {
+        "Analysis": mode_label,
+        "Settings": f"v{opt.get('_version')}",
+        "Nucleus diameter (measured)": f"{nuclei_diameter:.2f} µm",
+        "Resolution (scale factor)": f"{opt.get('scale_factor', float('nan')):.3g}",
+        "Contrast": "set by hand" if s.manual_contrast else "calibrated / saved",
+        "Skipped steps": ", ".join(PROCESSING_STEPS[k] for k in s.skip_steps) or "none",
+        "Depth correction": "on" if opt.get("z_atten_correction") else "off",
+    }
+    for name, old, new, src in opt.get("_histogram_changes") or []:
+        values[f"{name} (from the histogram)"] = f"{old} → {new}"
+    return Result("Settings used", values)
+
+
+def _nuclei_population(labels_df, stain_df):
+    """Nuclei mode: the summary of `print_population_summary` as results:
+    an overview (cells, nuclei, sizes) and one row per marker / combination."""
+    import pandas as pd
+    from helpers import notebook_helpers as nh
+
+    labels_df, is_2d = nh._volume_column_names(labels_df)
+    unit = "µm²" if is_2d else "µm³"
+    nuclei_rows = labels_df[labels_df["Condition"] == "NUCLEI"]
+    cyto_rows = labels_df[labels_df["Condition"] == "CYTOPLASM"]
+    total_nuclei = int(nuclei_rows.iloc[0]["Number"]) if not nuclei_rows.empty \
+        else int(labels_df.iloc[0]["Number"]) if len(labels_df) else 0
+    total_cells = total_nuclei
+    if not cyto_rows.empty and int(cyto_rows.iloc[0]["Number"]) > 0:
+        total_cells = int(cyto_rows.iloc[0]["Number"])
+
+    overview = {"Cells": total_cells, "Nuclei": total_nuclei}
+    word = "area" if is_2d else "volume"
+    if not nuclei_rows.empty:
+        m, sd = _mean_sd(nuclei_rows.iloc[0]["Nuclei size [um3]"])
+        overview[f"Nucleus {word}"] = f"{m:.1f} ± {sd:.1f} {unit}"
+    if "CYTOPLASM" in stain_df.index and not cyto_rows.empty:
+        m, sd = _mean_sd(cyto_rows.iloc[0]["Cytoplasm size [um3]"])
+        overview[f"Cell {word}"] = f"{m:.1f} ± {sd:.1f} {unit}"
+
+    rows = []
+    for combination, row in labels_df.iterrows():
+        if row["Condition"] in ("NUCLEI", "CYTOPLASM", "NUCLEI + CYTOPLASM"):
+            continue
+        n = int(row["Number"])
+        out = {"Marker": combination, "Condition": row["Condition"], "Positive cells": n,
+               "% of cells": round(100.0 * n / total_cells, 1) if total_cells else np.nan,
+               "Mean intensity (positive)": round(_mean_sd(row["Avg. marker intensity"])[0], 2)}
+        if "Avg. marker intensity (all cells)" in labels_df.columns:
+            out["Mean intensity (all cells)"] = round(
+                _mean_sd(row["Avg. marker intensity (all cells)"])[0], 2)
+        rows.append(out)
+    table = pd.DataFrame(rows).set_index("Marker") if rows else None
+    return overview, table
+
+
+def _output_files_result(output_dir):
+    import pandas as pd
+
+    rows = []
+    for name in sorted(os.listdir(output_dir)):
+        path = os.path.join(output_dir, name)
+        if os.path.isfile(path):
+            rows.append({"File": name, "Size": f"{os.path.getsize(path) / 1e6:.2f} MB"})
+    return Result("Output files", table=pd.DataFrame(rows).set_index("File") if rows else None,
+                  values=None if rows else {"(none)": ""})
+
+
+def _final_results(started, output_dir):
+    import time
+
+    minutes, seconds = divmod(int(time.time() - started), 60)
+    yield Result("Overview", {"Run time": f"{minutes} min {seconds} s",
+                              "Output folder": output_dir})
+    try:
+        yield _output_files_result(output_dir)
+    except OSError as error:
+        print(f"Output files not listed: {error}")
+
+
 def _save_figure(result, input_file, output_dir, suffix):
     """Save a figure returned by a plotting helper as ``<file><suffix>``."""
     import matplotlib.pyplot as plt
@@ -675,6 +785,7 @@ def _run_nuclei(s, input_file, output_dir):
         im['Original image'], stain_complete_df, (r_Z, r_Y, r_X),
         s.nuclei_diameter, s.cell_diameter, opt, is_2d=is_2d)
     im = nh.reset_processing_steps(im)
+    yield _settings_result(s, opt, nuclei_diameter, "Nuclei segmentation")
 
     # ---- Cells 9-14: processing --------------------------------------------
     im = yield from _processing(
@@ -736,6 +847,8 @@ def _run_nuclei(s, input_file, output_dir):
     if 'Nuclei' in seg:
         yield Layer("labels", "Nuclei", _labels(seg['Nuclei']), scale, group="NUCLEI",
                     translate=translate)
+    n_nuclei = _n_labels(seg['Nuclei']) if 'Nuclei' in seg else 0
+    yield Result("Overview", {"Nuclei": n_nuclei})
 
     yield step()
     seg, stain_complete_df = nh.segment_cytoplasm(
@@ -755,6 +868,10 @@ def _run_nuclei(s, input_file, output_dir):
     if 'Cytoplasm' in seg:
         yield Layer("labels", "Cell bodies", _labels(seg['Cytoplasm']), scale, group="CELLS",
                     translate=translate)
+    n_cells = _n_labels(seg['Cytoplasm']) if 'Cytoplasm' in seg else 0
+    if n_cells:
+        yield Result("Overview", {"Cells": n_cells})
+    n_reference = n_cells or n_nuclei
 
     yield step()
     seg = nh.segment_pcm(
@@ -770,12 +887,17 @@ def _run_nuclei(s, input_file, output_dir):
 
     yield step()
     seg = nh.assign_channel_labels(im, im_segmentation_stack=seg, stain_df=stain_df)
+    positivity = {}
     for condition in stain_complete_df.index:
         if condition in ("NUCLEI", "CYTOPLASM", "PCM") or condition not in seg:
             continue
         marker = stain_complete_df.loc[condition, "Marker"]
         yield Layer("labels", f"{condition} ({marker}) positive", _labels(seg[condition]), scale,
                     group="MARKERS", visible=False, translate=translate)
+        positivity[f"{condition} ({marker}) positive"] = _percent(
+            _n_labels(seg[condition]), n_reference)
+    if positivity:
+        yield Result("Marker positivity", positivity)
 
     yield step()
     seg = nh.detect_aggregates(
@@ -784,6 +906,7 @@ def _run_nuclei(s, input_file, output_dir):
     if 'Aggregates' in seg:
         yield Layer("labels", "Aggregates", _labels(seg['Aggregates']), scale,
                     group="AGGREGATES", visible=False, translate=translate)
+        yield Result("Overview", {"Aggregates": _n_labels(seg['Aggregates'])})
 
     # ---- Cells 23-25: quantification -------------------------------------------
     yield step()
@@ -800,6 +923,13 @@ def _run_nuclei(s, input_file, output_dir):
         is_2d=is_2d,
     )
     nh.print_population_summary(labels_df, stain_complete_df=stain_complete_df, stain_df=stain_df)
+    try:
+        overview, table = _nuclei_population(labels_df, stain_df)
+        yield Result("Overview", overview)
+        if table is not None:
+            yield Result("Marker positivity", table=table)
+    except Exception as error:  # noqa: BLE001 - the summary must not stop the run
+        print(f"Results summary not shown: {error}")
     labels_full_df = nh.build_full_labels_df(
         seg, im,
         stain_complete_df=stain_complete_df,
@@ -841,6 +971,7 @@ def _run_nuclei(s, input_file, output_dir):
 
     _write_run_record(s, input_file, output_dir, opt, voxel_size_used=[r_X, r_Y, r_Z],
                       nuclei_diameter_adapted=nuclei_diameter, skipped_steps=skipped_steps)
+    yield from _final_results(started, output_dir)
     yield Finished(output_dir=output_dir, n_cells=int(len(labels_full_df)),
                    seconds=time.time() - started, summary=f"{len(labels_full_df)} cells")
 
@@ -933,6 +1064,7 @@ def _run_ld(s, input_file, output_dir):
         im['Original image'], stain_complete_df, (r_Z, r_Y, r_X),
         s.nuclei_diameter, opt, nuclear_conditions, is_2d=is_2d)
     im = nh.reset_processing_steps(im)
+    yield _settings_result(s, opt, nuclei_diameter, "LIVE/DEAD")
 
     # ---- Cells 9-14: processing --------------------------------------------
     im = yield from _processing(
@@ -1019,6 +1151,7 @@ def _run_ld(s, input_file, output_dir):
     )
     yield Layer("labels", "Nuclei", _labels(seg['Nuclei']), scale, group="NUCLEI",
                 translate=translate)
+    yield Result("Overview", {"Nuclei (nuclear markers)": _n_labels(seg['Nuclei'])})
 
     yield step()
     seg, stain_complete_df = nh.segment_ld_cells(
@@ -1043,6 +1176,10 @@ def _run_ld(s, input_file, output_dir):
                         visible=False, translate=translate)
     yield Layer("labels", "Cells", _labels(seg['Cytoplasm']), scale, group="CELLS",
                 translate=translate)
+    cells_values = {"Cells": _n_labels(seg['Cytoplasm'])}
+    if stained is not None:
+        cells_values["Cells with a stained nucleus"] = _n_labels(stained)
+    yield Result("Overview", cells_values)
 
     yield step()
     seg, ld_cells_df = nh.classify_live_dead(
@@ -1063,6 +1200,21 @@ def _run_ld(s, input_file, output_dir):
             yield Layer("image", f"{name} cells (call)", (status == value).astype(np.uint8),
                         scale, group="CALL", colormap=colormap, opacity=0.5,
                         contrast_limits=(0, 1), translate=translate)
+    try:
+        counts = nh._ld_counts(ld_cells_df)
+        call = {"Cells": counts["total"],
+                "LIVE": _percent(counts["LIVE"], counts["total"]),
+                "DEAD": _percent(counts["DEAD"], counts["total"])}
+        if counts[nh.LD_UNCLASSIFIED]:
+            call["UNCLASSIFIED"] = _percent(counts[nh.LD_UNCLASSIFIED], counts["total"])
+        call["Viability LIVE / (LIVE + DEAD)"] = (
+            f"{counts['viability']:.1f} %" if np.isfinite(counts["viability"]) else "n/a")
+        call["Rule"] = s.ld_rule
+        yield Result("LIVE/DEAD call", call)
+        if len(ld_cells_df):
+            yield Result("Populations", table=nh._ld_status_table(ld_cells_df))
+    except Exception as error:  # noqa: BLE001 - the summary must not stop the run
+        print(f"LIVE/DEAD summary not shown: {error}")
 
     # ---- Cells 21-23: quantification ---------------------------------------------
     yield step()
@@ -1143,6 +1295,7 @@ def _run_ld(s, input_file, output_dir):
     _write_run_record(s, input_file, output_dir, opt, voxel_size_used=[r_X, r_Y, r_Z],
                       nuclei_diameter_adapted=nuclei_diameter, skipped_steps=skipped_steps,
                       live_cells=n_live, dead_cells=n_dead)
+    yield from _final_results(started, output_dir)
     yield Finished(output_dir=output_dir, n_cells=int(len(ld_cells_df)),
                    seconds=time.time() - started,
                    summary=f"{len(ld_cells_df)} cells: {n_live} LIVE, {n_dead} DEAD, "

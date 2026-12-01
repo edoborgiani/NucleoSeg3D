@@ -470,6 +470,129 @@ class LDStainTable(StainTable):
 
 
 # --------------------------------------------------------------------------
+# Results window
+# --------------------------------------------------------------------------
+
+def _format_value(value):
+    if isinstance(value, (float, np.floating)):
+        if not np.isfinite(value):
+            return "–"
+        return f"{value:.0f}" if float(value).is_integer() and abs(value) >= 100 else f"{value:.2f}"
+    if isinstance(value, (dict, list, tuple)):
+        return ", ".join(f"{k}: {v}" for k, v in value.items()) if isinstance(value, dict) \
+            else ", ".join(map(str, value))
+    return str(value)
+
+
+class ResultsWindow(QWidget):
+    """A quick look at the results, filled in while the run goes on
+    (`pipeline.Result` events): one section per kind of result, as a
+    two-column list (``values``) or a table (``table``)."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowFlags(Qt.Window)
+        self.setWindowTitle(f"{APP_NAME} - Results")
+        self.resize(620, 680)
+        self._sections = {}  # title -> {"box", "table", "values"}
+
+        self.title = QLabel("No run yet.")
+        self.title.setWordWrap(True)
+        copy = QPushButton("Copy all")
+        copy.setToolTip("Copy every table, tab-separated (paste into Excel).")
+        copy.clicked.connect(self._copy_all)
+        top = QHBoxLayout()
+        top.addWidget(self.title, 1)
+        top.addWidget(copy)
+
+        content = QWidget()
+        self._layout = QVBoxLayout(content)
+        self._layout.addStretch(1)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(content)
+        layout = QVBoxLayout(self)
+        layout.addLayout(top)
+        layout.addWidget(scroll)
+
+    def clear(self, title):
+        for section in self._sections.values():
+            section["box"].deleteLater()
+        self._sections = {}
+        self.title.setText(title)
+
+    def add(self, result):
+        section = self._section(result.section)
+        if result.table is not None:
+            df = result.table
+            section["values"] = None
+            headers = [df.index.name or ""] + [str(c) for c in df.columns]
+            rows = [[str(index)] + [_format_value(v) for v in row]
+                    for index, row in zip(df.index, df.itertuples(index=False))]
+        else:
+            if section["values"] is None:
+                section["values"] = {}
+            section["values"].update(result.values or {})
+            headers = ["", ""]
+            rows = [[str(k), _format_value(v)] for k, v in section["values"].items()]
+        self._fill(section["table"], headers, rows)
+
+    def _section(self, title):
+        if title not in self._sections:
+            box = QGroupBox(title)
+            table = QTableWidget()
+            table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+            table.verticalHeader().setVisible(False)
+            table.setSelectionMode(QAbstractItemView.ExtendedSelection)
+            QVBoxLayout(box).addWidget(table)
+            self._layout.insertWidget(self._layout.count() - 1, box)  # before the stretch
+            self._sections[title] = {"box": box, "table": table, "values": None}
+        return self._sections[title]
+
+    @staticmethod
+    def _fill(table, headers, rows):
+        table.clear()
+        table.setColumnCount(len(headers))
+        table.setRowCount(len(rows))
+        two_columns = headers == ["", ""]
+        table.horizontalHeader().setVisible(not two_columns)
+        table.setHorizontalHeaderLabels(headers)
+        for r, row in enumerate(rows):
+            for c, text in enumerate(row):
+                item = QTableWidgetItem(text)
+                if two_columns and c == 0:
+                    font = item.font()
+                    font.setBold(True)
+                    item.setFont(font)
+                table.setItem(r, c, item)
+        table.resizeColumnsToContents()
+        table.horizontalHeader().setStretchLastSection(True)
+        # show every row (the window scrolls, not each table)
+        height = table.horizontalHeader().height() if not two_columns else 0
+        height += sum(table.rowHeight(r) for r in range(table.rowCount()))
+        table.setFixedHeight(height + 2 * table.frameWidth() + 4)
+
+    def _copy_all(self):
+        import re
+
+        from qtpy.QtWidgets import QApplication
+
+        title = re.sub(r"<br\s*/?>", "\n", self.title.text())
+        lines = [re.sub(r"<[^>]+>", "", title), ""]
+        for title, section in self._sections.items():
+            table = section["table"]
+            lines.append(title)
+            if table.horizontalHeader().isVisible():
+                lines.append("\t".join(table.horizontalHeaderItem(c).text()
+                                       for c in range(table.columnCount())))
+            for r in range(table.rowCount()):
+                lines.append("\t".join(table.item(r, c).text() if table.item(r, c) else ""
+                                       for c in range(table.columnCount())))
+            lines.append("")
+        QApplication.clipboard().setText("\n".join(lines))
+
+
+# --------------------------------------------------------------------------
 # Hand-set contrast
 # --------------------------------------------------------------------------
 
@@ -599,6 +722,7 @@ class SegmentationPanel(QWidget):
         self._roi_layer = None          # the yellow ROI rectangle
         self._syncing_roi = False
         self._contrast_dialog = None    # open while the run waits for the contrast
+        self.results = ResultsWindow(self)
         self._build_ui()
         self._on_mode_changed()
 
@@ -867,8 +991,13 @@ class SegmentationPanel(QWidget):
         self.stop_button.setEnabled(False)
         self.stop_button.setToolTip("Stop after the step in progress.")
         self.stop_button.clicked.connect(self.stop)
+        self.results_button = QPushButton("Results")
+        self.results_button.setMinimumHeight(32)
+        self.results_button.setToolTip("Show the results window (filled in during the run).")
+        self.results_button.clicked.connect(self._show_results)
         buttons.addWidget(self.run_button, 3)
         buttons.addWidget(self.stop_button, 1)
+        buttons.addWidget(self.results_button, 1)
         run_layout.addLayout(buttons)
         self.progress = QProgressBar()
         self.progress.setValue(0)
@@ -1322,6 +1451,12 @@ class SegmentationPanel(QWidget):
         self._clear_run_layers()
         for layer in self._preview_layers:  # the run shows the ROI itself
             layer.visible = False
+        x0, x1, y0, y1, z0, z1 = roi
+        self.results.clear(
+            f"<b>{os.path.basename(path)}</b>" + (f" + {os.path.basename(dead)}" if dead else "")
+            + f" — {MODE_LABELS[s.mode]}<br>ROI x {x0}–{x1}, y {y0}–{y1}, z {z0}–{z1}. "
+              "<i>Running…</i>")
+        self._show_results()
         self.progress.setRange(0, len(pipeline.steps_for(s.mode)))
         self.progress.setValue(0)
         worker = create_worker(pipeline.run_pipeline, s, _start_thread=False)
@@ -1329,6 +1464,9 @@ class SegmentationPanel(QWidget):
         worker.errored.connect(self._on_error)
         worker.aborted.connect(lambda: self.status.setText("Stopped."))
         worker.finished.connect(lambda: self._set_busy(False))
+        worker.finished.connect(lambda: self.results.title.setText(
+            self.results.title.text().replace("<i>Running…</i>", "<b>Stopped</b> (no results "
+                                              "after the last step shown).")))
         self._worker = worker
         self._set_busy(True, "Starting…")
         worker.start()
@@ -1352,6 +1490,8 @@ class SegmentationPanel(QWidget):
                 self._add_layer(event)
             elif isinstance(event, pipeline.ContrastRequest):
                 self._open_contrast(event)
+            elif isinstance(event, pipeline.Result):
+                self.results.add(event)
             elif isinstance(event, pipeline.Finished):
                 self.progress.setValue(self.progress.maximum())
                 minutes, seconds = divmod(int(event.seconds), 60)
@@ -1359,8 +1499,14 @@ class SegmentationPanel(QWidget):
                                     f"{event.summary or f'{event.n_cells} cells'}. "
                                     f"Results in {event.output_dir}")
                 print(f"\nDone. Results in {event.output_dir}")
+                self.results.title.setText(self.results.title.text().replace(
+                    "<i>Running…</i>", f"<b>Done</b> in {minutes} min {seconds} s."))
         except Exception as error:  # noqa: BLE001 - a display problem must not stop the run
             print(f"Could not show {getattr(event, 'name', event)}: {error}")
+
+    def _show_results(self):
+        self.results.show()
+        self.results.raise_()
 
     def _open_contrast(self, request):
         """The run waits for the contrast: show the channels and the window."""
@@ -1587,6 +1733,10 @@ def _smoke_run(s, expected_suffix):
     n_steps = sum(isinstance(e, pipeline.Step) for e in events)
     assert n_steps == len(pipeline.steps_for(s.mode)), n_steps
     n_layers = sum(isinstance(e, pipeline.Layer) for e in events)
+    sections = {e.section for e in events if isinstance(e, pipeline.Result)}
+    expected = {"Settings used", "Overview", "Output files"} | (
+        {"LIVE/DEAD call"} if s.mode == "ld" else set())
+    assert expected <= sections, sections
     outputs = sorted(os.listdir(done.output_dir))
     print(f"Smoke run ({s.mode}): {done.summary}, {n_layers} layers, outputs {outputs}")
     assert any(name.endswith(expected_suffix) for name in outputs), outputs
