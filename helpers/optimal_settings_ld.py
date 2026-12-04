@@ -52,6 +52,7 @@ experiment choice, set in Cell 3.
 """
 
 import json
+from pathlib import Path
 
 from helpers.optimal_settings import (  # noqa: F401  (re-exported for the notebook)
     SETTINGS_DIR, SETTINGS_FILE, _SEGMENT_KEYS, _BATCH_OPTION_KEYS, load_optimal_settings,
@@ -91,7 +92,7 @@ def ld_settings_file(ld_version=LD_LATEST):
 
 
 def load_ld_settings(custom_settings=None, verbose=True, version="best", path=None,
-                     ld_version="1.2.2"):
+                     ld_version="1.2.2", ld_path=None):
     """The validated LIVE/DEAD settings, then ``custom_settings`` on top.
 
     - ``ld_version="1.2.2"`` (default): the nuclei settings of ``version``
@@ -105,6 +106,8 @@ def load_ld_settings(custom_settings=None, verbose=True, version="best", path=No
       top, validated on a LIVE/DEAD ground truth, including the
       LIVE/DEAD-only keys of `LD_ONLY_DEFAULTS` (changeable by name in
       ``custom_settings``).
+    - ``ld_path``: a LIVE/DEAD settings file (e.g. one added outside the
+      repository by the desktop app) used instead of ``ld_version``'s.
 
     A ``scale_factor`` given in ``custom_settings`` is used as given
     (``opt['scale_factor_fixed']``): the adaptation to the image (Cell 8,
@@ -112,11 +115,12 @@ def load_ld_settings(custom_settings=None, verbose=True, version="best", path=No
     resolution. Without it the resolution is adapted as before, so that a
     nucleus spans 12-19 voxels."""
     custom = dict(custom_settings or {})
-    ld_path = ld_settings_file(ld_version)
+    ld_path = Path(ld_path) if ld_path else ld_settings_file(ld_version)
     record = None
     ld_values = dict(LD_OVERRIDES)
     if ld_path is not None:
         record = json.loads(ld_path.read_text(encoding="utf-8"))
+        ld_version = str(record.get("version") or ld_version)
         version = record["nuclei_settings_version"]
         ld_values = dict(record["settings"])
     ld_only = {k: ld_values.pop(k, v) for k, v in LD_ONLY_DEFAULTS.items()}
