@@ -1,19 +1,21 @@
-"""Validated settings for the LIVE/DEAD notebook (NucleoSeg3D_LD_v1.2.2.ipynb).
+"""Validated settings for the LIVE/DEAD notebooks (NucleoSeg3D_LD_v1.2.2.ipynb,
+NucleoSeg3D_LD_v1.2.3.ipynb).
 
-The LIVE/DEAD notebook uses the validated settings of the nuclei notebook,
-read from ``settings/optimal_settings_v<version>.json``
+**LD v1.2.2** (``ld_version="1.2.2"``, the default of `load_ld_settings`): the
+LIVE/DEAD notebook uses the validated settings of the nuclei notebook, read
+from ``settings/optimal_settings_v<version>.json``
 (`helpers.optimal_settings.load_optimal_settings`, with ``custom_settings``
 on top). ``version='best'`` (default) takes the best-scoring version
-(`helpers.optimal_settings.best_version`, v1.6.41 at present); ``'1.6.4'``
+(`helpers.optimal_settings.best_version`, v1.6.42 at present); ``'1.6.4'``
 gives the settings the notebook used before. In the nuclei notebook the
 per-image steps act on the NUCLEI channel; here the nuclei are segmented
 from the merged **nuclear** markers (e.g. DEAD = EthD-1 / PI, a Hoechst
 counterstain), so:
 
 - the contrast of every nuclear marker is set from its own histogram
-  (calibrated rule, with gamma ``nuclei_gamma``: 1.15 in v1.6.41);
-- the NUCLEI histogram rules (v1.6.41: the nuclei edge fraction from the
-  signal-to-noise ratio) read the merged nuclear markers
+  (calibrated rule, with gamma ``nuclei_gamma``: 1.15 since v1.6.41);
+- the NUCLEI histogram rules (since v1.6.41: the nuclei edge fraction from
+  the signal-to-noise ratio) read the merged nuclear markers
   (`adapt_to_histograms`);
 - the typical nucleus is measured in the nuclear markers and
   ``nuclei_diameter``, ``scale_factor`` and the um sizes adapted to it;
@@ -26,17 +28,37 @@ counterstain), so:
 - the cell bodies (cytoplasmic markers, e.g. LIVE = calcein) get the
   validated smoothing, threshold, watershed split configuration, split gamma
   and size refinement. The steps after the watershed were validated on
-  nuclei only and are not applied to them, and neither are the v1.6.41
-  cell-body settings (``cyto_*``, tuned on the cytoplasm of the nuclei
-  notebook).
+  nuclei only and are not applied to them, and neither are the cell-body
+  settings of the nuclei notebook (``cyto_*``, tuned on its cytoplasm).
+
+**LD v1.2.3** (``ld_version="1.2.3"``, `LD_LATEST`): the first settings
+validated on a LIVE/DEAD ground truth
+(``settings/optimal_settings_ld_v1.2.3.json``: the nuclei settings of its
+``nuclei_settings_version`` with the LIVE/DEAD changes of its ``settings``
+on top). It adds:
+
+- ``ld_min_brightness`` / ``ld_edge_brightness`` / ``ld_min_snr`` /
+  ``ld_depth_correction``: the bright-signal filter (`ld_binary_threshold`),
+  with one value per localization (``{"nuclear": x, "cytoplasmic": y}``) and
+  every cell judged against the bright cells at its own depth
+  (`ld_filter_settings`);
+- ``body_options``: `segment_nuclei` options for the cell bodies
+  (`segment_ld_cells`: Z elongation, saddle and tall split);
+- the nuclei edge level validated on the LIVE/DEAD ground truth (the
+  histogram rule of the nuclei notebook is not applied).
 
 The LIVE/DEAD call itself (``min_positive_fraction``, ``ld_rule``) is an
 experiment choice, set in Cell 3.
 """
 
+import json
+
 from helpers.optimal_settings import (  # noqa: F401  (re-exported for the notebook)
-    SETTINGS_FILE, _SEGMENT_KEYS, _BATCH_OPTION_KEYS, load_optimal_settings,
+    SETTINGS_DIR, SETTINGS_FILE, _SEGMENT_KEYS, _BATCH_OPTION_KEYS, load_optimal_settings,
     settings_for_report, best_version)
+
+LD_VERSIONS = ("1.2.2", "1.2.3")
+LD_LATEST = LD_VERSIONS[-1]
 
 # Validated values that do not fit the LIVE/DEAD analysis. The rescue of
 # missed nuclei adds nuclei the threshold left out; in the LIVE/DEAD notebook
@@ -46,12 +68,43 @@ from helpers.optimal_settings import (  # noqa: F401  (re-exported for the noteb
 # override these.
 LD_OVERRIDES = {"nuclei_rescue_contrast": 0.0}
 
+# LD v1.2.3: LIVE/DEAD-only settings (not in the nuclei settings files), with
+# their "off" values (= LD v1.2.2 behaviour when not set).
+LD_ONLY_DEFAULTS = {
+    "ld_min_brightness": 0.0,
+    "ld_edge_brightness": 0.0,
+    "ld_min_snr": 0.0,
+    "ld_depth_correction": 0.0,
+    "body_options": {},
+}
 
-def load_ld_settings(custom_settings=None, verbose=True, version="best", path=None):
-    """The validated settings of ``version`` (``'best'`` = the best-scoring
-    settings file, or e.g. ``'1.6.4'``) with the LIVE/DEAD changes of
-    ``LD_OVERRIDES``, then ``custom_settings`` on top. ``path`` (a settings
-    file, e.g. one outside the repository) overrides ``version``.
+
+def ld_settings_file(ld_version=LD_LATEST):
+    """The LIVE/DEAD settings file of ``ld_version``
+    (``settings/optimal_settings_ld_v<ld_version>.json``; None for v1.2.2,
+    which uses the nuclei settings with `LD_OVERRIDES` only)."""
+    if ld_version not in LD_VERSIONS:
+        raise ValueError(f"ld_version must be one of {LD_VERSIONS}, not {ld_version!r}")
+    if ld_version == "1.2.2":
+        return None
+    return SETTINGS_DIR / f"optimal_settings_ld_v{ld_version}.json"
+
+
+def load_ld_settings(custom_settings=None, verbose=True, version="best", path=None,
+                     ld_version="1.2.2"):
+    """The validated LIVE/DEAD settings, then ``custom_settings`` on top.
+
+    - ``ld_version="1.2.2"`` (default): the nuclei settings of ``version``
+      (``'best'`` = the best-scoring settings file, or e.g. ``'1.6.4'``;
+      ``path``, a settings file, overrides it) with the LIVE/DEAD changes of
+      `LD_OVERRIDES`;
+    - ``ld_version="1.2.3"``: the LIVE/DEAD settings file
+      (`ld_settings_file`): the nuclei settings of its
+      ``nuclei_settings_version`` (``version`` is not used; ``path`` still
+      overrides the nuclei settings file) with its LIVE/DEAD ``settings`` on
+      top, validated on a LIVE/DEAD ground truth, including the
+      LIVE/DEAD-only keys of `LD_ONLY_DEFAULTS` (changeable by name in
+      ``custom_settings``).
 
     A ``scale_factor`` given in ``custom_settings`` is used as given
     (``opt['scale_factor_fixed']``): the adaptation to the image (Cell 8,
@@ -59,21 +112,58 @@ def load_ld_settings(custom_settings=None, verbose=True, version="best", path=No
     resolution. Without it the resolution is adapted as before, so that a
     nucleus spans 12-19 voxels."""
     custom = dict(custom_settings or {})
-    opt = load_optimal_settings({**LD_OVERRIDES, **custom}, verbose=verbose, version=version,
-                                path=path)
-    # only what the user set is kept by the histogram rules (not LD_OVERRIDES)
-    opt["_custom_keys"] = sorted(custom)
+    ld_path = ld_settings_file(ld_version)
+    record = None
+    ld_values = dict(LD_OVERRIDES)
+    if ld_path is not None:
+        record = json.loads(ld_path.read_text(encoding="utf-8"))
+        version = record["nuclei_settings_version"]
+        ld_values = dict(record["settings"])
+    ld_only = {k: ld_values.pop(k, v) for k, v in LD_ONLY_DEFAULTS.items()}
+    custom_ld = {k: custom.pop(k) for k in list(custom) if k in LD_ONLY_DEFAULTS} \
+        if record is not None else {}
+    opt = load_optimal_settings({**ld_values, **custom}, verbose=verbose and record is None,
+                                version=version, path=path)
+    if record is not None:
+        opt.update(ld_only)
+        opt.update(custom_ld)
+    # only what the user set is kept by the histogram rules (not the LIVE/DEAD values)
+    opt["_custom_keys"] = sorted(set(custom) | set(custom_ld))
+    opt["ld_settings_version"] = ld_version
     opt["scale_factor_fixed"] = "scale_factor" in custom
     if verbose:
-        changed = {k: v for k, v in LD_OVERRIDES.items() if k not in custom}
-        if changed:
-            print("LIVE/DEAD: " + ", ".join(f"{k} = {v!r}" for k, v in changed.items())
-                  + " (rescue of missed nuclei off: positivity is read from the "
-                  "threshold masks).")
+        if record is not None:
+            v = record.get("validation", {})
+            print(f"LIVE/DEAD optimal settings v{record['version']} ({ld_path.name}; nuclei "
+                  f"settings v{opt.get('_version')}), validated on {v.get('n_images', '?')} "
+                  f"LIVE/DEAD ground truth(s): {v.get('summary', '')}.")
+            if custom or custom_ld:
+                print("Changed by custom_settings: " + ", ".join(
+                    f"{k} = {val!r}" for k, val in sorted({**custom, **custom_ld}.items())))
+        else:
+            changed = {k: v for k, v in LD_OVERRIDES.items() if k not in custom}
+            if changed:
+                print("LIVE/DEAD: " + ", ".join(f"{k} = {v!r}" for k, v in changed.items())
+                      + " (rescue of missed nuclei off: positivity is read from the "
+                      "threshold masks).")
         if opt["scale_factor_fixed"]:
             print(f"scale_factor = {opt['scale_factor']:g} from custom_settings: used as given "
                   "(not adapted to the image).")
     return opt
+
+
+def ld_filter_settings(opt):
+    """Cell 15 (LD v1.2.3): keyword arguments of `ld_binary_threshold`
+    (``min_brightness``, ``edge_brightness``, ``min_snr``,
+    ``depth_correction``) from ``opt``, or None when the settings have no
+    LIVE/DEAD filter values (LD v1.2.2: the notebook's own Cell 3 values are
+    used)."""
+    if opt.get("ld_settings_version", "1.2.2") == "1.2.2":
+        return None
+    return {"min_brightness": opt["ld_min_brightness"],
+            "edge_brightness": opt["ld_edge_brightness"],
+            "min_snr": opt["ld_min_snr"],
+            "depth_correction": opt["ld_depth_correction"]}
 
 
 # Size refinement / splitting settings shared by the nuclei and the cell bodies.
@@ -97,11 +187,13 @@ def set_nuclear_contrast(im_original, stain_complete_df, original_stain_complete
 
 
 def adapt_to_histograms(im_original, stain_complete_df, opt, nuclear_conditions):
-    """Cell 8 (v1.6.41 settings): the NUCLEI histogram rules
+    """Cell 8 (v1.6.41 settings and later): the NUCLEI histogram rules
     (``opt['histogram_rules']``), read on the merged nuclear markers, when
-    ``opt['adapt_to_histograms']``. Settings given in ``custom_settings``
-    are kept. Updates ``opt`` in place; returns ``[(setting, old, new, feature)]``.
-    Nothing changes with the v1.6.4 settings (no rules)."""
+    ``opt['adapt_to_histograms']`` (off in LD v1.2.3: its nuclei edge level
+    was validated on a LIVE/DEAD ground truth). Settings given in
+    ``custom_settings`` are kept. Updates ``opt`` in place; returns
+    ``[(setting, old, new, feature)]``. Nothing changes with the v1.6.4
+    settings (no rules)."""
     opt["_histogram_changes"] = []
     if not opt.get("adapt_to_histograms") or not opt.get("histogram_rules"):
         return []
@@ -165,8 +257,11 @@ def adapt_to_image(im_original, stain_complete_df, voxel_size_zyx, nuclei_diamet
 
 def correct_depth(im_final_stack, stain_complete_df, opt, nuclear_conditions, voxel_z=None):
     """Cell 9: compensate the signal lost with depth when
-    ``opt['z_atten_correction']`` (off in the validated settings);
-    'NUCLEI' in ``opt['z_atten_conditions']`` = every nuclear marker."""
+    ``opt['z_atten_correction']`` (off in the validated settings: on the
+    LIVE/DEAD ground truth it made the deep LIVE cells merge; LD v1.2.3
+    judges the deep cells at their own depth in the bright-signal filter
+    instead); 'NUCLEI' in ``opt['z_atten_conditions']`` = every nuclear
+    marker."""
     if not opt["z_atten_correction"] or im_final_stack['Original image'].shape[0] <= 2:
         return im_final_stack
     from helpers.notebook_helpers import ld_correct_depth, plot_z_attenuation
@@ -197,15 +292,20 @@ def nuclei_settings(opt):
 
 def cell_body_settings(opt):
     """Cell 18: keyword arguments of `segment_ld_cells` (watershed split
-    configuration, split gamma and size refinement)."""
-    return {"nuclei_split_config": opt["nuclei_split_config"],
-            **{k: opt[k] for k in _SHARED_SEGMENT_KEYS}}
+    configuration, split gamma and size refinement; LD v1.2.3:
+    ``body_options``)."""
+    out = {"nuclei_split_config": opt["nuclei_split_config"],
+           **{k: opt[k] for k in _SHARED_SEGMENT_KEYS}}
+    if opt.get("body_options"):
+        out["body_options"] = dict(opt["body_options"])
+    return out
 
 
 def ld_batch_settings(opt):
     """Cell 6: keyword arguments of `run_ld_batch_folder` (every image gets
-    its own nuclear-marker contrast, histogram rules and size adaptation)."""
-    options = {k: opt[k] for k in _BATCH_OPTION_KEYS}
+    its own nuclear-marker contrast, histogram rules and size adaptation;
+    LD v1.2.3: the bright-signal filter and the cell-body options)."""
+    options = {k: opt[k] for k in _BATCH_OPTION_KEYS if k in opt}
     options["z_atten_model"] = opt["z_atten_model"] if opt["z_atten_correction"] else "off"
     options["auto_adapt"] = opt["auto_adapt_settings"]
     options["adapt_scale"] = not opt.get("scale_factor_fixed", False)
@@ -214,9 +314,16 @@ def ld_batch_settings(opt):
         rules = {k: r for k, r in opt["histogram_rules"].items()
                  if k.partition(".")[0] not in keep}
         options["histogram_rules"] = rules if opt.get("adapt_to_histograms") and rules else None
-    return {"scale_factor": opt["scale_factor"], "zoom_factors": opt["zoom_factors"],
-            "nuclei_split_config": opt["nuclei_split_config"],
-            **{k: opt[k] for k in _SHARED_SEGMENT_KEYS},
-            **{k: opt[k] for k in ("sigma", "num_plateaus", "plateau_factor",
-                                   "threshold_method")},
-            "nuclei_options": options}
+    out = {"scale_factor": opt["scale_factor"], "zoom_factors": opt["zoom_factors"],
+           "nuclei_split_config": opt["nuclei_split_config"],
+           **{k: opt[k] for k in _SHARED_SEGMENT_KEYS},
+           **{k: opt[k] for k in ("sigma", "num_plateaus", "plateau_factor",
+                                  "threshold_method")},
+           "nuclei_options": options}
+    filt = ld_filter_settings(opt)
+    if filt is not None:  # LD v1.2.3
+        out.update(ld_min_brightness=filt["min_brightness"],
+                   ld_edge_brightness=filt["edge_brightness"],
+                   ld_min_snr=filt["min_snr"], ld_depth_correction=filt["depth_correction"],
+                   body_options=dict(opt.get("body_options") or {}))
+    return out

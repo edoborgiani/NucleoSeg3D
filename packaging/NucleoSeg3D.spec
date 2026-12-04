@@ -81,6 +81,8 @@ hiddenimports += [
     "helpers.optimal_settings",
     "helpers.optimal_settings_ld",
     "helpers.histogram_adapt",
+    "helpers.depth_window",
+    "helpers.nuclei_side",
     "SimpleITK",
     "cv2",
 ]

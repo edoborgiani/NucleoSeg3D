@@ -6521,11 +6521,30 @@ def run_denoise(im_final_stack, stain_complete_df):
     return im_final_stack
 
 
-def run_contrast_gamma(im_final_stack, stain_complete_df):
-    """Apply per-channel contrast and gamma adjustments and display histogram."""
+def run_contrast_gamma(im_final_stack, stain_complete_df, depth_window=None):
+    """Apply per-channel contrast and gamma adjustments and display histogram.
+
+    ``depth_window`` (v1.6.42, opt-in; None = off, as every earlier version):
+    ``{"config": {...}, "r_z_um": float}`` -> the NUCLEI channel gets the
+    per-depth contrast window of `helpers.depth_window` instead of one
+    Cont_min / Cont_max for the whole stack."""
     _, img = _stage_input(im_final_stack, 'Adjusted image')
-    _store_stage(im_final_stack, 'Adjusted image',
-                 apply_contrast_gamma_per_channel(img, stain_complete_df))
+    adjusted = apply_contrast_gamma_per_channel(img, stain_complete_df)
+    if depth_window and "NUCLEI" in stain_complete_df.index and img.shape[0] >= 3:
+        from helpers.depth_window import window_profile, apply_window
+        c = stain_complete_df.index.get_loc("NUCLEI")
+        row = stain_complete_df.loc["NUCLEI"]
+        lo, hi, prof = window_profile(img[..., c], float(row["Cont_min"]), float(row["Cont_max"]),
+                                      float(depth_window["r_z_um"]), depth_window.get("config"))
+        if prof is not None:
+            adjusted[..., c] = apply_window(img[..., c], lo, hi, float(row["Gamma"]))
+            on = prof["strength_z"] > 0
+            print(f"NUCLEI per-depth contrast window (nuclei_depth_window): corrected "
+                  f"{int(on.sum())} of {len(on)} slices"
+                  + (f", from slice {int(np.argmax(on))} (SNR ratio < "
+                     f"{float(prof['snr_ratio'][np.argmax(on)]):.2f} of the best slab)" if on.any()
+                     else " (the SNR never drops enough)") + ".")
+    _store_stage(im_final_stack, 'Adjusted image', adjusted)
     hist_plot(im_final_stack['Adjusted image'], stain_complete_df)
     return im_final_stack
 
@@ -9191,6 +9210,91 @@ def rescue_missed_nuclei(labels, intensity, spacing_zyx, min_contrast=0.25, grow
     return out, n_added
 
 
+def merge_second_pass_nuclei(labels, extra_labels, max_overlap=0.0, volume_range=(0.5, 1.5)):
+    """v1.6.42 (opt-in, ``nuclei_second_pass_gamma``): add the nuclei of a
+    second segmentation (``extra_labels``, same grid) that lie where
+    ``labels`` has nothing - at most ``max_overlap`` of their volume inside
+    a label - and are nucleus-sized (``volume_range`` x the median volume of
+    ``labels``). The labels already found are not changed.
+
+    Returns ``(labels, n_added)``."""
+    labels = np.asarray(labels)
+    extra_labels = np.asarray(extra_labels)
+    sizes = np.bincount(labels.ravel())[1:]
+    sizes = sizes[sizes > 0]
+    if not sizes.size or not extra_labels.any():
+        return labels, 0
+    ref = float(np.median(sizes))
+    esz = np.bincount(extra_labels.ravel())
+    inside = np.bincount(extra_labels.ravel(), weights=(labels > 0).ravel().astype(np.float64),
+                         minlength=esz.size)
+    lo, hi = volume_range
+    keep = [i for i in range(1, esz.size)
+            if esz[i] > 0 and inside[i] <= max_overlap * esz[i] and lo * ref <= esz[i] <= hi * ref]
+    if not keep:
+        return labels, 0
+    out = labels.copy()
+    next_id = int(out.max()) + 1
+    lut = np.zeros(esz.size, dtype=np.int64)
+    lut[keep] = np.arange(next_id, next_id + len(keep))
+    new = lut[extra_labels]
+    free = (new > 0) & (out == 0)
+    out[free] = new[free].astype(out.dtype)
+    return out, len(keep)
+
+
+def nuclei_second_pass_config(gamma, sigma, num_plateaus, plateau_factor, threshold_method,
+                              global_threshold_weight, sauvola_weight):
+    """v1.6.42: the ``nuclei_second_pass`` argument of `segment_nuclei` (None =
+    off when ``gamma`` is 0 / None): the NUCLEI gamma of the second pass and
+    the processing settings of Cells 13-15 it repeats."""
+    if not gamma or float(gamma) <= 0:
+        return None
+    return {"gamma": float(gamma), "sigma": sigma, "num_plateaus": num_plateaus,
+            "plateau_factor": plateau_factor, "threshold_method": threshold_method,
+            "global_threshold_weight": global_threshold_weight, "sauvola_weight": sauvola_weight}
+
+
+def _nuclei_second_pass(im_final_stack, stain_df, stain_complete_df, c, labels, r_zxyz,
+                        nuclei_diameter, config, seg_kwargs):
+    """Cells 12-17 again on the NUCLEI channel ``c`` at gamma ``config['gamma']``
+    (from its 'Denoised image'), then `merge_second_pass_nuclei`."""
+    import contextlib
+    import io
+    global hist_plot_with_thresholds
+    cond = stain_complete_df.index[c]
+    sdf = stain_complete_df.iloc[[c]].copy()
+    sdf["Gamma"] = float(config["gamma"])
+    denoised = im_final_stack['Denoised image'][:, :, :, c:c + 1]
+    plot = hist_plot_with_thresholds
+    hist_plot_with_thresholds = lambda *a, **k: None  # noqa: E731  (no second histogram plot)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            adjusted = apply_contrast_gamma_per_channel(denoised, sdf)
+            filtered = apply_gaussian_smoothing(adjusted, config["sigma"])
+            del adjusted
+            equalized = apply_histogram_equalization_per_channel(
+                filtered, config["num_plateaus"], config["plateau_factor"])
+            threshold = apply_threshold_per_channel(
+                equalized, stain_complete_df=sdf, nuclei_diameter=nuclei_diameter,
+                cell_diameter=2.5 * nuclei_diameter, r_zxyz=r_zxyz,
+                threshold_method=config["threshold_method"],
+                global_threshold_weight=config["global_threshold_weight"],
+                sauvola_weight=config["sauvola_weight"])
+            del equalized
+            extra = segment_nuclei(
+                {"Threshold image": threshold, "Filtered image": filtered,
+                 "Denoised image": denoised},
+                stain_df=stain_df.loc[[cond]], stain_complete_df=sdf, **seg_kwargs)["Nuclei"]
+    finally:
+        hist_plot_with_thresholds = plot
+    out, n_added = merge_second_pass_nuclei(labels, extra)
+    print(f"Second pass at NUCLEI gamma {config['gamma']:g} (nuclei_second_pass_gamma): "
+          f"+{n_added} nucleus-sized nuclei where none was found -> {int(out.max())} nuclei. "
+          "Not validated on a ground truth: check them in napari.")
+    return out
+
+
 # v1.6.4: what the settings of validation_tuning/multi_v168/best_settings.json
 # were tuned for. On GT1 (0.33 um pixels) and GT2/GT4 (0.21 um), both at
 # scale_factor 0.5, a nucleus of 8 um spanned 12 and 19 voxels: the voxel-based
@@ -9536,7 +9640,7 @@ def adapt_scale_2d(nuclei_diameter, scale_factor, pixel_um, verbose=True):
 
 def adapt_nuclei_settings(measurement, settings, voxel_size_zyx, reference=None,
                           min_measured=15, adapt_scale=True, diameter_tolerance=0.1,
-                          verbose=True):
+                          verbose=True, min_snr=3.0):
     """v1.6.4: adapt the NUCLEI settings to the nuclei measured in the image.
 
     ``settings``: dict with at least ``nuclei_diameter`` and ``scale_factor``
@@ -9557,7 +9661,11 @@ def adapt_nuclei_settings(measurement, settings, voxel_size_zyx, reference=None,
     - ``z_elongation`` is not changed: the tuned value did not follow the
       measured elongation (GT2/GT4 nuclei measure ~1.5, 2.5 scored best).
 
-    Nothing changes if fewer than ``min_measured`` nuclei were measured.
+    Nothing changes if fewer than ``min_measured`` nuclei were measured, or
+    (v1.6.42) if the measured nuclei are less than ``min_snr`` x the noise
+    above the background: in a very noisy image the measure then picks up
+    noise specks (~2.7 um measured for ~7 um nuclei, at a measured
+    signal/noise ~1); on the ground truths it was >= 8.9.
     Returns ``(adapted settings, changes)``, ``changes`` = list of
     ``(name, old, new, reason)``.
     """
@@ -9568,6 +9676,14 @@ def adapt_nuclei_settings(measurement, settings, voxel_size_zyx, reference=None,
     if n < min_measured or "eq_diameter_um" not in measurement:
         if verbose:
             print(f"Only {n} nuclei measured (< {min_measured}): settings left as they are.")
+        return out, changes
+    if min_snr and measurement.get("snr", np.inf) < min_snr:
+        if verbose:
+            print(f"Nucleus size not adapted: the measured nuclei are only "
+                  f"{measurement['snr']:.1f} x the noise above the background (< {min_snr:g}; "
+                  f"noise taken for nuclei, measured {measurement['eq_diameter_um']:.1f} um). "
+                  f"nuclei_diameter {settings['nuclei_diameter']:g} um (Cell 3) and the other "
+                  "settings left as they are.")
         return out, changes
     measured = round(float(measurement["eq_diameter_um"]), 1)
     current = float(settings["nuclei_diameter"])
@@ -9729,6 +9845,9 @@ def segment_nuclei(
     nuclei_tall_elongation_factor=0.0,
     nuclei_rescue_contrast=0.0,
     nuclei_rescue_grow_fraction=0.35,
+    nuclei_second_pass=None,
+    nuclei_side_recovery=None,
+    nuclei_drop_truncated=False,
 ):
     """
     Segment nuclei from the image using watershed, StarDist, or Cellpose.
@@ -9865,12 +9984,36 @@ def segment_nuclei(
         label, brighter than ``nuclei_rescue_contrast`` x the median nucleus
         peak (above background), each grown to ``nuclei_rescue_grow_fraction``
         of its own peak. Runs before the edge refinement. Default 0 = off.
+    nuclei_second_pass : dict, optional
+        v1.6.42, 3D watershed only, opt-in (`nuclei_second_pass_config`; None
+        = off, the validated behaviour). For high-background images, where
+        the threshold takes dim nuclei for background: the NUCLEI channel is
+        processed and segmented again at a lower gamma (1.0 lifts the dim
+        nuclei), and its nuclei that lie where none was found and are
+        nucleus-sized are added (`merge_second_pass_nuclei`); the nuclei
+        already found are not changed. On the high-background ground truth
+        it recovered about 40% of the missed nuclei, with about as many
+        false detections (mean F1 not better): check the result.
+    nuclei_side_recovery : dict, optional
+        v1.6.42, 3D, opt-in (None = off). ``{"min_snr": x}``: after the second
+        pass, add the missed nucleus-shaped spots of deep, dim stacks
+        (`helpers.nuclei_side.recover_by_shape`). Set by the optimal settings
+        only with the per-depth NUCLEI window, on the stacks its gate
+        switches on.
+    nuclei_drop_truncated : bool
+        v1.6.42, 3D, opt-in (default False). Remove the nuclei cut by the top /
+        bottom of the stack or an XY border of the ROI with less than half of
+        them inside (`helpers.nuclei_side.drop_truncated`).
 
     Returns
     -------
     im_segmentation_stack : dict
         Dict with key 'Nuclei' mapping to the integer label array (Z, Y, X).
     """
+    # v1.6.42: the arguments of a second-pass segment_nuclei call (no second pass in it)
+    _seg_kwargs = {k: v for k, v in locals().items()
+                   if k not in ("im_final_stack", "stain_df", "stain_complete_df",
+                                "nuclei_second_pass", "progress")}
     from skimage.measure import label as skimage_label
 
     # Physical spacing (for the label expansion) vs the spacing seen by the
@@ -10101,6 +10244,15 @@ def segment_nuclei(
             rescue_contrast=nuclei_rescue_contrast, rescue_grow_fraction=nuclei_rescue_grow_fraction,
             edge_fraction=nuclei_edge_fraction, edge_margin_um=nuclei_edge_margin_um,
             expand_um=nuclei_expand_um)
+        if nuclei_second_pass and not deep_learning:  # v1.6.42, opt-in
+            im_out = _nuclei_second_pass(
+                im_final_stack, stain_df, stain_complete_df, c, im_out,
+                _seg_kwargs["r_zxyz"], nuclei_diameter, nuclei_second_pass, _seg_kwargs)
+        if nuclei_side_recovery or nuclei_drop_truncated:  # v1.6.42, opt-in
+            from helpers.nuclei_side import finish_nuclei_labels
+            im_out = finish_nuclei_labels(
+                im_out, im_final_stack['Denoised image'][:, :, :, c], physical_zyx,
+                side_recovery=nuclei_side_recovery, drop_truncated_nuclei=nuclei_drop_truncated)
         im_segmentation_stack['Nuclei'] = im_out
 
     return im_segmentation_stack
@@ -11998,6 +12150,16 @@ BATCH_NUCLEI_OPTIONS = {
     # v1.6.41: {setting: rule} of settings that follow each image's channel
     # histograms (helpers/histogram_adapt.py); None = off
     "histogram_rules": None,
+    # v1.6.42: opt-in second pass at this NUCLEI gamma for high-background
+    # images (segment_nuclei(nuclei_second_pass=...)); 0 = off
+    "nuclei_second_pass_gamma": 0.0,
+    # v1.6.42: opt-in per-depth NUCLEI contrast window for deep, dim stacks
+    # (helpers/depth_window.py config dict, applied when the stack passes its
+    # depth / SNR gate); None = off
+    "nuclei_depth_window": None,
+    # v1.6.42: opt-in, remove the nuclei cut by the image border with less
+    # than half inside (helpers/nuclei_side.py)
+    "nuclei_drop_truncated": False,
 }
 # v1.6.41: names of the optimal settings (histogram rules) in cyto_split_config
 _BATCH_CYTO_RULE_KEYS = {
@@ -12127,6 +12289,12 @@ def _process_single_image_batch(
                 cyto_rules[_BATCH_CYTO_RULE_KEYS[head] + dot + rest] = r
         changes += adapt_settings(cyto_split_config, cyto_rules, feats)
         histogram_note = "; ".join(f"{n} {o} -> {v} ({s})" for n, o, v, s in changes) or "no change"
+        from helpers.histogram_adapt import nuclei_background_note
+        note = nuclei_background_note((feats.get("NUCLEI") or {}).get("snr"),
+                                      second_pass_on=bool(opts["nuclei_second_pass_gamma"]))
+        if note:  # v1.6.42
+            print(f"[{os.path.basename(str(input_file))}] {note}")
+            histogram_note += f"; {note}"
     adapted_note = "off"
     if opts["auto_adapt"] and not is_2d and "NUCLEI" in stain_complete_df.index:  # v1.6.4
         adapted, changes = adapt_settings_to_image(
@@ -12168,7 +12336,19 @@ def _process_single_image_batch(
             im_final_stack['Denoised image'], opts["z_bg_radius_um"], (r_zZ, r_zY, r_zX),
             percentile=opts["z_bg_percentile"],
             channels=[stain_complete_df.index.get_loc("NUCLEI")])
-    im_final_stack = run_contrast_gamma(im_final_stack, stain_complete_df=stain_complete_df)
+    depth_window = None
+    if opts["nuclei_depth_window"] is not None and "NUCLEI" in stain_complete_df.index:  # v1.6.42
+        from helpers.depth_window import depth_gate, depth_gate_features
+        gate_on, why = depth_gate(depth_gate_features(
+            im_final_stack['Original image'][..., stain_complete_df.index.get_loc("NUCLEI")], r_Z),
+            opts["nuclei_depth_window"])
+        print(f"[{os.path.basename(str(input_file))}] per-depth NUCLEI window "
+              f"{'ON' if gate_on else 'off'}: {why}")
+        histogram_note += f"; per-depth NUCLEI window {'on' if gate_on else 'off'} ({why})"
+        if gate_on:
+            depth_window = {"config": opts["nuclei_depth_window"], "r_z_um": r_zZ}
+    im_final_stack = run_contrast_gamma(im_final_stack, stain_complete_df=stain_complete_df,
+                                        depth_window=depth_window)
     im_final_stack = run_smooth(im_final_stack, stain_complete_df=stain_complete_df, sigma=sigma)
     im_final_stack = run_equalize(
         im_final_stack, stain_complete_df=stain_complete_df,
@@ -12235,6 +12415,14 @@ def _process_single_image_batch(
         split_gamma_step=split_gamma_step,
         min_piece_fraction=min_piece_fraction,
         **{k: opts[k] for k in _BATCH_SEGMENT_NUCLEI_KEYS},
+        nuclei_second_pass=nuclei_second_pass_config(  # v1.6.42, opt-in (None = off)
+            opts["nuclei_second_pass_gamma"], sigma, num_plateaus, plateau_factor,
+            threshold_method, opts["global_threshold_weight"], opts["sauvola_weight"]),
+        # v1.6.42, opt-in: side-view recovery with the per-depth window (gated stacks only)
+        nuclei_side_recovery=({"min_snr": opts["nuclei_depth_window"]["recover_shape_snr"]}
+                              if depth_window and opts["nuclei_depth_window"].get("recover_shape_snr")
+                              else None),
+        nuclei_drop_truncated=opts["nuclei_drop_truncated"],
     )
     im_segmentation_stack, stain_complete_df = segment_cytoplasm(
         im_final_stack,
@@ -13593,9 +13781,49 @@ def ld_correct_depth(original, stain_complete_df, nuclear_conditions, conditions
     return image, profiles, conds
 
 
+def ld_depth_profile(sm, mask, max_gain=5.0, min_voxels=50):
+    """LIVE/DEAD v1.2.3: how the signal of the stained objects fades with depth.
+
+    Per Z slice, the 90th percentile of the (smoothed) intensity inside the
+    threshold mask above the slice background (median outside the mask); a
+    straight line is fitted to its logarithm along Z (weighted by the mask
+    voxels of the slice, slices with fewer than ``min_voxels`` left out).
+    Returns ``(scale, background)``: per slice, the fitted signal relative to
+    its brightest slice (1 = no loss; at least 1 / ``max_gain``), and the
+    per-slice background. With too few slices the scale is 1 everywhere."""
+    nz = sm.shape[0]
+    bg = np.zeros(nz, dtype=np.float64)
+    level = np.full(nz, np.nan)
+    weight = np.zeros(nz)
+    for z in range(nz):
+        out = sm[z][~mask[z]]
+        bg[z] = float(np.median(out)) if out.size else 0.0
+        inside = sm[z][mask[z]]
+        if inside.size >= min_voxels:
+            level[z] = float(np.percentile(inside, 90)) - bg[z]
+            weight[z] = inside.size
+    ok = np.isfinite(level) & (level > 0)
+    if nz < 3 or ok.sum() < 3:
+        return np.ones(nz), bg
+    zs = np.arange(nz, dtype=np.float64)
+    slope, icept = np.polyfit(zs[ok], np.log(level[ok]), 1, w=np.sqrt(weight[ok]))
+    fit = np.exp(icept + slope * zs)
+    scale = np.clip(fit / fit.max(), 1.0 / max_gain, 1.0)
+    return scale, bg
+
+
+def _ld_filter_value(value, is_nuclear):
+    """LIVE/DEAD v1.2.3: a bright-signal filter setting is one number for every marker,
+    or ``{"nuclear": x, "cytoplasmic": y}`` (missing key = 0, test off)."""
+    if isinstance(value, dict):
+        return float(value.get("nuclear" if is_nuclear else "cytoplasmic", 0.0) or 0.0)
+    return float(value or 0.0)
+
+
 def ld_binary_threshold(im_final_stack, stain_complete_df, nuclei_diameter, r_zxyz,
                         conditions=None, nuclear_conditions=None,
-                        min_brightness=0.3, edge_brightness=0.15, min_snr=5.0):
+                        min_brightness=0.3, edge_brightness=0.15, min_snr=5.0,
+                        depth_correction=0.0):
     """LIVE/DEAD v1.2.2, Cell 15: keep only the clearly bright signal of the
     LIVE/DEAD stains in their threshold masks.
 
@@ -13618,16 +13846,33 @@ def ld_binary_threshold(im_final_stack, stain_complete_df, nuclei_diameter, r_zx
       (typical bright cell - background) above the background are background.
 
     The pieces left smaller than the small-island limit of Cell 15 are
-    removed. Every factor at 0 = that test off. The masks of
+    removed. Every factor at 0 = that test off.
+
+    LIVE/DEAD v1.2.3, ``depth_correction`` (0-1; 0 = v1.2.2): in a thick sample the
+    signal of the stained cells fades with depth while the background stays
+    flat (on the LIVE/DEAD ground truth the bright cells are ~3.5x dimmer at the bottom of the
+    stack), so a cutoff set on the whole stack removed most of the deep
+    cells. With it, the brightness of every voxel and object above the
+    background is divided by ``ld_depth_profile`` (the fitted signal loss at
+    its Z slice) ** ``depth_correction`` before the ``min_brightness`` /
+    ``edge_brightness`` tests: each cell is compared with the bright cells
+    at its own depth. The background, noise and ``min_snr`` test are per Z
+    slice too. The masks of
     ``im_final_stack['Threshold image']`` are changed in place: they are what
     the segmentation (Cells 17-18) and the positivity of the LIVE/DEAD call
     (Cell 19) use. Returns ``im_final_stack``.
     """
-    if not (min_brightness or edge_brightness or min_snr):
-        print("LIVE/DEAD bright-signal filter off.")
-        return im_final_stack
+    spec = {"min_brightness": min_brightness, "edge_brightness": edge_brightness,
+            "min_snr": min_snr, "depth_correction": depth_correction}
+    nuclear = {str(c).upper() for c in (nuclear_conditions or [])}
     if conditions is None:
         conditions = [c for c in stain_complete_df.index if ld_role(c)]
+    per_cond = {cond: {k: _ld_filter_value(v, str(cond).upper() in nuclear) for k, v in spec.items()}
+                for cond in conditions}
+    if not any(v["min_brightness"] or v["edge_brightness"] or v["min_snr"]
+               for v in per_cond.values()):
+        print("LIVE/DEAD bright-signal filter off.")
+        return im_final_stack
     thr = im_final_stack['Threshold image']
     den = im_final_stack['Denoised image']
     r_zX, r_zY, r_zZ = r_zxyz
@@ -13636,10 +13881,15 @@ def ld_binary_threshold(im_final_stack, stain_complete_df, nuclei_diameter, r_zx
         nucleus_vox = np.pi * (nuclei_diameter / 2.0) ** 2 / (r_zX * r_zY)
     else:
         nucleus_vox = _sphere_volume_um3(nuclei_diameter) / (r_zX * r_zY * r_zZ)
-    nuclear = {str(c).upper() for c in (nuclear_conditions or [])}
     rows = []
     for cond in conditions:
         if cond not in stain_complete_df.index:
+            continue
+        min_brightness, edge_brightness, min_snr, depth_correction = (
+            per_cond[cond][k] for k in ("min_brightness", "edge_brightness", "min_snr",
+                                        "depth_correction"))
+        if not (min_brightness or edge_brightness or min_snr):
+            rows.append({"Condition": cond, "Objects kept": "filter off"})
             continue
         c = stain_complete_df.index.get_loc(cond)
         mask = thr[..., c] > 0
@@ -13657,17 +13907,49 @@ def ld_binary_threshold(im_final_stack, stain_complete_df, nuclei_diameter, r_zx
         noise = max(0.5, 1.4826 * float(np.median(np.abs(outside - bg))))
         del outside
         labels, n = ndi.label(mask)
-        peaks = np.asarray(ndi.maximum(sm, labels, index=np.arange(1, n + 1)), dtype=float)
-        ref = float(np.percentile(peaks, 90)) if n >= 3 else float(peaks.max())
-        span = max(ref - bg, 1e-6)
-        cut_obj = max(bg + float(min_brightness or 0) * span, bg + float(min_snr or 0) * noise)
-        keep = np.zeros(n + 1, dtype=bool)
-        keep[1:] = peaks >= cut_obj
-        new = keep[labels]
-        del labels
-        cut_vox = bg + float(edge_brightness or 0) * span
-        if edge_brightness:
-            new &= sm >= cut_vox
+        depth = float(depth_correction or 0.0)
+        if depth > 0 and not is_2d:
+            # LD v1.2.3: brightness above the slice background, relative to the
+            # signal expected at that depth
+            scale, bg_z = ld_depth_profile(sm, mask)
+            scale = scale ** depth
+            rel = (sm - bg_z[:, None, None].astype(np.float32)) / scale[:, None, None].astype(np.float32)
+            snr_map = None
+            if min_snr:
+                noise_z = np.array([max(0.5, 1.4826 * float(np.median(np.abs(
+                    sm[z][~mask[z]] - bg_z[z])))) if (~mask[z]).any() else noise
+                    for z in range(sm.shape[0])])
+                snr_map = ((sm - bg_z[:, None, None].astype(np.float32))
+                           / noise_z[:, None, None].astype(np.float32))
+            peaks = np.asarray(ndi.maximum(rel, labels, index=np.arange(1, n + 1)), dtype=float)
+            ref = float(np.percentile(peaks, 90)) if n >= 3 else float(peaks.max())
+            span = max(ref, 1e-6)
+            keep = np.zeros(n + 1, dtype=bool)
+            keep[1:] = peaks >= float(min_brightness or 0) * span
+            if snr_map is not None:
+                snr_peaks = np.asarray(ndi.maximum(snr_map, labels, index=np.arange(1, n + 1)))
+                keep[1:] &= snr_peaks >= float(min_snr)
+                del snr_map
+            new = keep[labels]
+            del labels
+            cut_obj = bg + float(min_brightness or 0) * span  # at the brightest depth
+            cut_vox = bg + float(edge_brightness or 0) * span
+            if edge_brightness:
+                new &= rel >= float(edge_brightness) * span
+            del rel
+            ref = bg + ref
+        else:
+            peaks = np.asarray(ndi.maximum(sm, labels, index=np.arange(1, n + 1)), dtype=float)
+            ref = float(np.percentile(peaks, 90)) if n >= 3 else float(peaks.max())
+            span = max(ref - bg, 1e-6)
+            cut_obj = max(bg + float(min_brightness or 0) * span, bg + float(min_snr or 0) * noise)
+            keep = np.zeros(n + 1, dtype=bool)
+            keep[1:] = peaks >= cut_obj
+            new = keep[labels]
+            del labels
+            cut_vox = bg + float(edge_brightness or 0) * span
+            if edge_brightness:
+                new &= sm >= cut_vox
         del sm
         min_size = np.ceil((0.4 if str(cond).upper() in nuclear else 0.8) * nucleus_vox)
         new = remove_small_islands(new, min_size)
@@ -13682,8 +13964,12 @@ def ld_binary_threshold(im_final_stack, stain_complete_df, nuclei_diameter, r_zx
             "Mask voxels removed [%]": round(100.0 * (1 - np.count_nonzero(new) / max(n_vox, 1)), 1),
         })
         del mask, new
-    print(f"LIVE/DEAD bright-signal filter (objects >= {min_brightness:g} x the typical bright "
-          f"cell and >= {min_snr:g} x noise above background; voxels >= {edge_brightness:g} x):")
+    for cond, v in per_cond.items():
+        print(f"LIVE/DEAD bright-signal filter, {cond}: objects >= {v['min_brightness']:g} x the "
+              f"typical bright cell and >= {v['min_snr']:g} x noise above background; voxels >= "
+              f"{v['edge_brightness']:g} x"
+              + (f"; brightness relative to the signal at each depth (correction "
+                 f"{v['depth_correction']:g})" if v['depth_correction'] else ""))
     if rows:
         _display_if_notebook(pd.DataFrame(rows).set_index("Condition"))
         for r in rows:
@@ -13992,6 +14278,15 @@ def _ld_combine_nuclei_and_bodies(nuclei, bodies, spacing, nuclei_diameter,
     return cells, nuc_out, stained, info
 
 
+def _ld_body_options(body_options):
+    """LIVE/DEAD v1.2.3: the `segment_nuclei` options of the cell bodies, checked."""
+    opts = dict(body_options or {})
+    unknown = set(opts) - set(_BATCH_SEGMENT_NUCLEI_KEYS)
+    if unknown:
+        raise TypeError(f"segment_ld_cells: unknown body option(s) {sorted(unknown)}")
+    return opts
+
+
 def segment_ld_cells(
     im_final_stack,
     im_segmentation_stack,
@@ -14014,10 +14309,17 @@ def segment_ld_cells(
     split_gamma_step=0.0,
     min_piece_fraction=0.2,
     progress=None,
+    body_options=None,
 ):
     """LD Cell 18: segment the cell bodies from the markers set as
     **cytoplasmic** and combine them with the nuclei of Cell 17 into one
     label per cell.
+
+    LIVE/DEAD v1.2.3: ``body_options`` (dict, watershed only) are
+    `segment_nuclei` options applied to the cell bodies (``z_elongation``,
+    ``nuclei_saddle_dip``, ``nuclei_tall_*``, ``nuclei_edge_*``, ...; keys of
+    `_BATCH_SEGMENT_NUCLEI_KEYS`), with the body's diameter as reference.
+    None / {} = as v1.2.2 (watershed and size refinement only).
 
     The cytoplasmic threshold masks (Cell 15) are merged and segmented like
     the nuclei, at the scale of ``cell_diameter`` (watershed and size
@@ -14131,6 +14433,7 @@ def segment_ld_cells(
                 progress=progress,
                 refine_gamma_levels=refine_gammas,
                 min_piece_fraction=min_piece_fraction,
+                **_ld_body_options(body_options),
             )['Nuclei']
         del merged
         bodies = np.asarray(bodies, dtype=np.int32)
@@ -14942,6 +15245,8 @@ def _process_single_image_ld_batch(
     ld_min_brightness=0.0,
     ld_edge_brightness=0.0,
     ld_min_snr=0.0,
+    ld_depth_correction=0.0,
+    body_options=None,
 ):
     """Run the LIVE/DEAD notebook (Cells 4-33) on one file, without viewers,
     inline plots or PNG subfolders, writing every output file into
@@ -14952,7 +15257,10 @@ def _process_single_image_ld_batch(
     v1.2.2: ``nuclei_split_config`` (watershed split configuration, nuclei
     and cell bodies) and ``nuclei_options`` (the v1.6.4 NUCLEI options of
     `BATCH_NUCLEI_OPTIONS`, applied to the nuclear markers; missing keys =
-    off, as in v1.2.1)."""
+    off, as in v1.2.1).
+
+    v1.2.3: ``ld_depth_correction`` and per-localization filter values
+    (`ld_binary_threshold`), ``body_options`` (`segment_ld_cells`)."""
     opts = dict(BATCH_NUCLEI_OPTIONS, **(nuclei_options or {}))
     unknown = set(opts) - set(BATCH_NUCLEI_OPTIONS)
     if unknown:
@@ -15068,7 +15376,8 @@ def _process_single_image_ld_batch(
     im_final_stack = ld_binary_threshold(  # v1.2.2: clearly bright LIVE/DEAD signal only
         im_final_stack, stain_complete_df, nuclei_diameter, (r_zX, r_zY, r_zZ),
         nuclear_conditions=nuclear_conditions, min_brightness=ld_min_brightness,
-        edge_brightness=ld_edge_brightness, min_snr=ld_min_snr)
+        edge_brightness=ld_edge_brightness, min_snr=ld_min_snr,
+        depth_correction=ld_depth_correction)  # v1.2.3
 
     # Cell 16
     ld_params = _ld_parameters(
@@ -15081,9 +15390,13 @@ def _process_single_image_ld_batch(
     ld_params['Split gamma step'] = split_gamma_step
     ld_params['Min split piece fraction'] = min_piece_fraction
     ld_params['Scale factor'] = scale_factor
-    ld_params['LD min brightness'] = ld_min_brightness
-    ld_params['LD edge brightness'] = ld_edge_brightness
-    ld_params['LD min SNR'] = ld_min_snr
+    def _txt(v):  # v1.2.3: per-localization values are dicts
+        return str(v) if isinstance(v, dict) else v
+    ld_params['LD min brightness'] = _txt(ld_min_brightness)
+    ld_params['LD edge brightness'] = _txt(ld_edge_brightness)
+    ld_params['LD min SNR'] = _txt(ld_min_snr)
+    ld_params['LD depth correction'] = _txt(ld_depth_correction)
+    ld_params['Cell body options'] = str(body_options or {})
     if nuclei_split_config is not None:
         ld_params['Watershed split config'] = str(nuclei_split_config)
     ld_params.update({f"Nuclei option {k}": (str(v) if isinstance(v, (list, dict)) else v)
@@ -15145,6 +15458,7 @@ def _process_single_image_ld_batch(
         nuclei_diameter=nuclei_diameter,
         cell_diameter=cell_diameter,
         trig_cellpose_cyto=trig_cellpose_cyto,
+        body_options=body_options,  # v1.2.3
         **size_kwargs,
     )
     im_segmentation_stack, ld_cells_df = classify_live_dead(
@@ -15307,6 +15621,8 @@ def run_ld_batch_folder(
     ld_edge_brightness=0.0,
     ld_min_snr=0.0,
     calibrated_contrast=None,
+    ld_depth_correction=0.0,
+    body_options=None,
 ):
     """Process every supported image file in *input_folder* with the full
     LIVE/DEAD pipeline and write each image's outputs into its own
@@ -15321,7 +15637,9 @@ def run_ld_batch_folder(
     every image gets its own nuclear-marker contrast and size adaptation.
     ``ld_min_brightness``, ``ld_edge_brightness``, ``ld_min_snr``: the
     bright-signal filter of the LIVE/DEAD masks (`ld_binary_threshold`;
-    default 0 = off).
+    default 0 = off). v1.2.3: each may be ``{"nuclear": x, "cytoplasmic":
+    y}``; ``ld_depth_correction`` (the filter judges every cell against the
+    signal at its own depth) and ``body_options`` (`segment_ld_cells`).
 
     Returns
     -------
@@ -15387,6 +15705,8 @@ def run_ld_batch_folder(
                 ld_min_brightness=ld_min_brightness,
                 ld_edge_brightness=ld_edge_brightness,
                 ld_min_snr=ld_min_snr,
+                ld_depth_correction=ld_depth_correction,
+                body_options=body_options,
                 iterative_split=iterative_split,
                 oversize_factor=oversize_factor,
                 max_split_iterations=max_split_iterations,

@@ -251,11 +251,12 @@ def settings_versions():
 
     Returns a list of dicts: ``version``, ``path``, ``source`` ('app' or
     'added'), ``mean_f1``, ``f1_50``, ``n_ground_truths`` and ``best`` (the
-    highest nuclei mean F1 on the manual ground truths, then F1@0.5, then the
-    number of ground truths, as ``helpers.optimal_settings.best_version``)."""
+    best nuclei scores on the manual ground truths, compared on the ground
+    truths both files were scored on, as
+    ``helpers.optimal_settings.best_version``)."""
     from helpers import optimal_settings as osx
 
-    found = {}
+    found, records = {}, {}
     for source, folder in (("app", osx.SETTINGS_DIR), ("added", user_settings_dir())):
         if not folder.is_dir():
             continue
@@ -275,9 +276,10 @@ def settings_versions():
                                   f1_50=float(v.get("f1_50") or 0.0),
                                   n_ground_truths=len(record.get("ground_truths") or []),
                                   best=False)
+            records[version] = record
     out = list(found.values())
     if out:
-        best = max(out, key=lambda d: (d["mean_f1"], d["f1_50"], d["n_ground_truths"]))
+        best = out[osx.best_record_index([records[d["version"]] for d in out])]
         best["best"] = True
     out.sort(key=lambda d: (not d["best"], [-p for p in _version_key(d["version"])]))
     return out

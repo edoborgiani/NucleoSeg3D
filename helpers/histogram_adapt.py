@@ -31,6 +31,28 @@ import numpy as np
 FEATURES = ("background", "noise", "p99", "p99_9", "p99_95", "snr", "signal_range",
             "bright_fraction", "tail_ratio", "saturated_fraction")
 
+# v1.6.42: NUCLEI signal-to-noise of the ground truths the settings were
+# validated on (lowest: GT1, a high-background image, where the threshold
+# took ~16% of the nuclei, the dim ones, for background; the others >= 22).
+VALIDATED_NUCLEI_SNR = (9.0, 90.2)
+HIGH_BACKGROUND_SNR = 20.0
+
+
+def nuclei_background_note(snr, second_pass_on=False):
+    """v1.6.42: a note when the NUCLEI channel has a high background
+    (histogram ``snr`` below `HIGH_BACKGROUND_SNR`), else None."""
+    if snr is None or not np.isfinite(snr) or snr >= HIGH_BACKGROUND_SNR:
+        return None
+    lo, hi = VALIDATED_NUCLEI_SNR
+    where = (f"below the validated range ({lo:g}-{hi:g}): results not validated"
+             if snr < lo else f"at the low end of the validated range ({lo:g}-{hi:g})")
+    tip = ("the second pass (nuclei_second_pass_gamma) is on: check the added nuclei in napari"
+           if second_pass_on else
+           'if nuclei are missing, try custom_settings = {"nuclei_second_pass_gamma": 1.0} '
+           "(Cell 4) and check the added nuclei in napari (it also adds some false detections)")
+    return (f"High background in the NUCLEI channel: signal-to-noise {snr:.1f}, {where}. "
+            f"Dim nuclei may be taken for background; {tip}.")
+
 
 def channel_histogram_features(channel):
     """Histogram features of one channel (Z, Y, X) or (Y, X); see the module

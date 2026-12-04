@@ -1,0 +1,389 @@
+{
+  "version": "1.6.42",
+  "description": "Settings of NucleoSeg3D v1.6.42: the nuclei settings of v1.6.41 (unchanged) + the cell-body global threshold weight adapted to the noise of the cytoplasm / membrane channels (histogram_rules), fitted and checked leave-one-image-out; checked on nine manual ground truths (three new: GT7, GT8, GT9). Opt-in, off by default and not validated leave-one-image-out: a per-depth NUCLEI contrast window for deep stacks whose signal-to-noise ratio drops with depth (nuclei_depth_window, helpers/depth_window.py), with a side-view recovery of missed nuclei on the stacks it switches on (recover_shape_snr), and nuclei_drop_truncated (nuclei cut by the image border with less than half inside removed; helpers/nuclei_side.py).",
+  "source": "validation_tuning/v177, v178, v179_depth_win, v179_side",
+  "ground_truths": [
+    "GT1",
+    "GT2",
+    "GT3",
+    "GT4",
+    "GT5",
+    "GT6",
+    "GT7",
+    "GT8",
+    "GT9"
+  ],
+  "validation": {
+    "objective": "mean F1 over IoU 0.5-0.75 (whole crop)",
+    "all": {
+      "mean_f1": 0.533,
+      "f1_50": 0.758,
+      "mean_cell_iou": 0.543
+    },
+    "per_image": {
+      "GT1": {
+        "mean_f1": 0.3,
+        "f1_50": 0.655,
+        "nuclei_edge_fraction": 0.207,
+        "tp": 133,
+        "fp": 59,
+        "fn": 81
+      },
+      "GT2": {
+        "mean_f1": 0.605,
+        "f1_50": 0.805,
+        "nuclei_edge_fraction": 0.324,
+        "tp": 70,
+        "fp": 7,
+        "fn": 27
+      },
+      "GT3": {
+        "mean_f1": 0.565,
+        "f1_50": 0.771,
+        "nuclei_edge_fraction": 0.359,
+        "tp": 113,
+        "fp": 16,
+        "fn": 51
+      },
+      "GT4": {
+        "mean_f1": 0.649,
+        "f1_50": 0.829,
+        "nuclei_edge_fraction": 0.349,
+        "tp": 109,
+        "fp": 12,
+        "fn": 33
+      },
+      "GT5": {
+        "mean_f1": 0.608,
+        "f1_50": 0.706,
+        "nuclei_edge_fraction": 0.32,
+        "tp": 66,
+        "fp": 13,
+        "fn": 42
+      },
+      "GT6": {
+        "mean_f1": 0.629,
+        "f1_50": 0.829,
+        "nuclei_edge_fraction": 0.351,
+        "tp": 124,
+        "fp": 20,
+        "fn": 31
+      },
+      "GT7": {
+        "nuclei_edge_fraction": 0.341,
+        "mean_f1": 0.439,
+        "f1_50": 0.733
+      },
+      "GT8": {
+        "nuclei_edge_fraction": 0.348,
+        "mean_f1": 0.492,
+        "f1_50": 0.736
+      },
+      "GT9": {
+        "mean_f1": 0.505,
+        "f1_50": 0.759,
+        "nuclei_edge_fraction": 0.267,
+        "tp": 172,
+        "fp": 43,
+        "fn": 66
+      }
+    },
+    "note": "Every ground truth scored as a new image: calibrated NUCLEI window, measured nucleus size, settings adapted to its own channel histograms. Nuclei identical to v1.6.41 on GT1-GT6 (same nuclei settings and rule). GT7 and GT8 are painted tighter than the edge rule (edge at 0.45 / 0.40 of each nucleus' peak), GT9 slightly tighter (0.38).",
+    "same_images_as_v1.6.41": {
+      "mean_f1": 0.559,
+      "f1_50": 0.766
+    }
+  },
+  "histogram_rules_evidence": {
+    "nuclei_edge_fraction": "v1.6.41 rule kept: every edge-fraction rule refitted on eight or nine images loses 0.013-0.044 mean F1 on one of GT1-GT6 (GT7 and GT8 want edge >= 0.40 because of their tight painting).",
+    "cyto_threshold.global_threshold_weight": "best global threshold weight per image (sauvola 0.48, grow 1.07) vs log10 of the mean noise of the membrane / intracellular channels; leave-one-image-out (interpolated) 0.547 vs 0.541 mean cell IoU, no image worse; checked by real runs at each image's value: 0.541 -> 0.548, F1@0.5 0.608 -> 0.626 (eight images). Refitted on nine images it changes the weights by <= 0.04 for ~+0.001: kept as fitted on eight.",
+    "not_adapted": "nuclei_gamma (rules lose 0.02-0.14 on some image; GT9 wants ~1.45, GT1 1.0, not predicted by any histogram feature; shared best still 1.15), nuclei_rescue_contrast (rules gain <= 0.001); cell-body sauvola weight and growth (rules lose > 0.01 on some image); two-feature rules (a + b1 f1 + b2 f2 over 36 features, leave-one-image-out): none accepted."
+  },
+  "changes": {
+    "histogram_rules": [
+      "nuclei_edge_fraction from NUCLEI snr",
+      "+ cyto_threshold.global_threshold_weight from the cytoplasm / membrane noise"
+    ],
+    "nuclei_depth_window": [
+      null,
+      "false (opt-in)"
+    ],
+    "nuclei_drop_truncated": [
+      null,
+      "false (opt-in)"
+    ]
+  },
+  "cytoplasm_tuning": {
+    "ground_truth": "Cellpose (cyto3) cell bodies of the annotated nuclei, on the calibrated contrast",
+    "objective": "mean over the images of the mean cell IoU",
+    "rule": {
+      "channel": "cyto",
+      "feature": "noise",
+      "log": true,
+      "a": 0.045,
+      "b": 0.362,
+      "lo": 0.0,
+      "hi": 0.45,
+      "round": 3
+    },
+    "mean_cell_iou_8_images": 0.548,
+    "v1.6.41_mean_cell_iou_8_images": 0.541,
+    "mean_cell_iou_9_images": 0.543,
+    "per_image": {
+      "GT1": {
+        "global_threshold_weight": 0.45,
+        "mean_cell_iou": 0.49,
+        "cells_f1_50": 0.519,
+        "v1.6.41_mean_cell_iou": 0.472
+      },
+      "GT2": {
+        "global_threshold_weight": 0.128,
+        "mean_cell_iou": 0.554,
+        "cells_f1_50": 0.608,
+        "v1.6.41_mean_cell_iou": 0.549
+      },
+      "GT3": {
+        "global_threshold_weight": 0.077,
+        "mean_cell_iou": 0.464,
+        "cells_f1_50": 0.421,
+        "v1.6.41_mean_cell_iou": 0.444
+      },
+      "GT4": {
+        "global_threshold_weight": 0.11,
+        "mean_cell_iou": 0.579,
+        "cells_f1_50": 0.641,
+        "v1.6.41_mean_cell_iou": 0.577
+      },
+      "GT5": {
+        "global_threshold_weight": 0.128,
+        "mean_cell_iou": 0.617,
+        "cells_f1_50": 0.763,
+        "v1.6.41_mean_cell_iou": 0.617
+      },
+      "GT6": {
+        "global_threshold_weight": 0.057,
+        "mean_cell_iou": 0.652,
+        "cells_f1_50": 0.88,
+        "v1.6.41_mean_cell_iou": 0.652
+      },
+      "GT7": {
+        "global_threshold_weight": 0.084,
+        "mean_cell_iou": 0.528,
+        "cells_f1_50": 0.611,
+        "v1.6.41_mean_cell_iou": 0.516
+      },
+      "GT8": {
+        "global_threshold_weight": 0.115,
+        "mean_cell_iou": 0.501,
+        "cells_f1_50": 0.562,
+        "v1.6.41_mean_cell_iou": 0.496
+      },
+      "GT9": {
+        "global_threshold_weight": 0.36,
+        "mean_cell_iou": 0.499,
+        "cells_f1_50": 0.542
+      }
+    },
+    "note": "These measure agreement with Cellpose rather than accuracy."
+  },
+  "opt_in": {
+    "nuclei_depth_window": {
+      "status": "off by default; NOT validated leave-one-image-out",
+      "gate": "stack >= 30 um deep and SNR of the deepest third between 5.8 and 20 (original NUCLEI channel)",
+      "ground_truths": "GT1 and GT9 completed at depth (deep nuclei with contrast >= 5x noise added, checked by eye); one more deep image with a count-only ground truth (193 nuclei)",
+      "mean_f1_off": 0.5202,
+      "mean_f1_with_gate": 0.5232,
+      "per_image": {
+        "GT1": {
+          "depth_um": 58.4,
+          "snr_bottom": 4.332,
+          "gate_on": false,
+          "mean_f1_off": 0.2731,
+          "mean_f1_with_gate": 0.2731
+        },
+        "GT2": {
+          "depth_um": 40.0,
+          "snr_bottom": 34.534,
+          "gate_on": false,
+          "mean_f1_off": 0.5946,
+          "mean_f1_with_gate": 0.5946
+        },
+        "GT3": {
+          "depth_um": 44.8,
+          "snr_bottom": 62.987,
+          "gate_on": false,
+          "mean_f1_off": 0.5677,
+          "mean_f1_with_gate": 0.5677
+        },
+        "GT4": {
+          "depth_um": 44.8,
+          "snr_bottom": 49.777,
+          "gate_on": false,
+          "mean_f1_off": 0.6603,
+          "mean_f1_with_gate": 0.6603
+        },
+        "GT5": {
+          "depth_um": 40.0,
+          "snr_bottom": 36.572,
+          "gate_on": false,
+          "mean_f1_off": 0.6393,
+          "mean_f1_with_gate": 0.6393
+        },
+        "GT6": {
+          "depth_um": 42.4,
+          "snr_bottom": 52.672,
+          "gate_on": false,
+          "mean_f1_off": 0.5787,
+          "mean_f1_with_gate": 0.5787
+        },
+        "GT7": {
+          "depth_um": 42.4,
+          "snr_bottom": 44.931,
+          "gate_on": false,
+          "mean_f1_off": 0.4319,
+          "mean_f1_with_gate": 0.4319
+        },
+        "GT8": {
+          "depth_um": 23.2,
+          "snr_bottom": 64.189,
+          "gate_on": false,
+          "mean_f1_off": 0.4833,
+          "mean_f1_with_gate": 0.4833
+        },
+        "GT9": {
+          "depth_um": 38.4,
+          "snr_bottom": 7.237,
+          "gate_on": true,
+          "mean_f1_off": 0.453,
+          "mean_f1_with_gate": 0.4802
+        }
+      },
+      "count_only_image": "gate on: 87 -> 118 of 193 nuclei found",
+      "why_not_default": "only GT9 benefits among the scored ground truths, and the lower SNR limit (5.8, between GT1 4.3 and GT9 7.2) was set after seeing that GT1 is not helped; without the gate the window costs up to -0.026 mean F1 on a non-deep image; gates fitted on depth / SNR, a depth-dependent threshold and the z-attenuation correction all failed leave-one-image-out",
+      "scores_note": "mean F1 on the ground truths masked as for this check (GT1 and GT9 completed at depth): not comparable with validation.per_image"
+    },
+    "side_view_recovery": {
+      "setting": "nuclei_depth_window_config.recover_shape_snr = 1.5 (with the per-depth window, gated stacks only; 0 = off)",
+      "GT9": "with the truncation rule: mean F1 0.486 -> 0.504 (true positives 163 -> 185, false positives 44 -> 65; plateau 1.0-2.0)",
+      "count_only_image": "104 -> 128 of 193 nuclei found (with the truncation rule)",
+      "caveat": "only GT9 scored, partly circularly (its deep nuclei were added by a peak detector); ungated it adds unpainted spots on the bright ground truths (up to -0.08), hence only on the gated stacks"
+    },
+    "nuclei_drop_truncated": {
+      "rule": "a nucleus cut by the top / bottom of the stack or by an XY border of the ROI counts only if more than half of it is inside (whole size predicted from its uncut directions; no fitted parameter)",
+      "mean_f1_9_images": {
+        "without": 0.5227,
+        "with": 0.532
+      },
+      "worst_image": -0.007,
+      "caveat": "scored against ground truths redefined by the same rule (the annotators did paint many cut nuclei)"
+    },
+    "nuclei_second_pass_gamma": {
+      "status": "0 = off; not validated on a ground truth of a high-background image",
+      "GT1": "gamma 1.0 recovers ~40% of the missed nuclei but adds about as many detections outside every annotated nucleus (mean F1 0.300 -> 0.287)",
+      "GT9": "+14 nuclei, mean F1 0.506 -> 0.495"
+    }
+  },
+  "settings": {
+    "scale_factor": 0.5,
+    "sigma": 0.1,
+    "num_plateaus": 2,
+    "plateau_factor": 0.5,
+    "threshold_method": "median",
+    "split_gamma": 2.0,
+    "split_gamma_step": 1.0,
+    "min_piece_fraction": 0.2,
+    "size_reference": "blend",
+    "iterative_split": true,
+    "oversize_factor": 1.75,
+    "max_split_iterations": 3,
+    "merge_undersized": true,
+    "undersize_factor": 0.6,
+    "z_elongation": 3.0,
+    "nuclei_expand_um": 0.0,
+    "z_bg_radius_um": 10.0,
+    "z_bg_percentile": 40.0,
+    "nuclei_flare_trim_factor": 0.0,
+    "z_atten_strength": 1.0,
+    "nuclei_saddle_dip": 0.9,
+    "nuclei_edge_fraction": 0.3,
+    "nuclei_edge_margin_um": 1.0,
+    "nuclei_tall_volume_factor": 1.3,
+    "nuclei_tall_elongation_factor": 1.2,
+    "nuclei_rescue_contrast": 0.55,
+    "nuclei_rescue_grow_fraction": 0.5,
+    "z_atten_correction": false,
+    "z_atten_model": "exp",
+    "z_atten_conditions": [
+      "NUCLEI"
+    ],
+    "zoom_factors": [
+      1.0,
+      1.0,
+      1.0
+    ],
+    "resample_edge_mode": "nearest",
+    "global_threshold_weight": 0.05,
+    "sauvola_weight": 0.9,
+    "nuclei_split_config_overrides": {
+      "nuclei_bridge_shrink_factor": 0.22,
+      "nuclei_seed_min_fraction": 0.03,
+      "nuclei_min_roundness": 0.55,
+      "nuclei_gradient_smooth_sigma": 1.5,
+      "nuclei_intensity_weight": 1.0,
+      "nuclei_gradient_weight": 1.0,
+      "nuclei_z_anisotropy_factor": 1.0
+    },
+    "nuclei_contrast": "calibrated",
+    "nuclei_gamma": 1.15,
+    "suggest_contrast": true,
+    "auto_adapt_settings": true,
+    "cyto_threshold": {
+      "threshold_method": "huang",
+      "global_threshold_weight": 0.18,
+      "sauvola_weight": 0.48,
+      "window_um": 26.9
+    },
+    "cyto_membrane_close_fraction": 0.061,
+    "cyto_membrane_fill_area_factor": 0.57,
+    "cyto_split_by_intensity_gradient": false,
+    "cyto_mask_close_um": 0.72,
+    "cyto_fill_holes": false,
+    "cyto_grow_um": 1.07,
+    "adapt_to_histograms": true,
+    "histogram_rules": {
+      "nuclei_edge_fraction": {
+        "channel": "NUCLEI",
+        "feature": "snr",
+        "log": true,
+        "a": 0.062,
+        "b": 0.152,
+        "lo": 0.15,
+        "hi": 0.4,
+        "round": 3
+      },
+      "cyto_threshold.global_threshold_weight": {
+        "channel": "cyto",
+        "feature": "noise",
+        "log": true,
+        "a": 0.045,
+        "b": 0.362,
+        "lo": 0.0,
+        "hi": 0.45,
+        "round": 3
+      }
+    },
+    "nuclei_depth_window": false,
+    "nuclei_depth_window_config": {
+      "strength": 0.5,
+      "snr_start": 0.7,
+      "snr_ramp": 0.2,
+      "slab_um": 12.0,
+      "max_gain": 4.0,
+      "min_depth_um": 30.0,
+      "min_snr_bottom": 5.8,
+      "max_snr_bottom": 20.0,
+      "recover_shape_snr": 1.5
+    },
+    "nuclei_drop_truncated": false
+  }
+}
