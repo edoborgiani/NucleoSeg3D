@@ -1,0 +1,79 @@
+{
+ "version": "1.2.3",
+ "nuclei_settings_version": "1.6.42",
+ "description": "LIVE/DEAD settings validated on a manual LIVE/DEAD ground truth (LD-GT1: 457 EthD-1 dead nuclei, 795 calcein live cell bodies, 161 Z slices at 2.5 um, 0.65 um pixels): the nuclei settings v1.6.42 with (1) a bright-signal filter that judges every cell against the bright cells at its own depth, one setting per localization, (2) the cell bodies segmented like nuclei (Z elongation, saddle and tall split), (3) the nuclei edge level of the annotated dead nuclei (no histogram rule), (4) no rescue of missed nuclei. Use cell_diameter = the XY diameter of a cell body as it looks in the image (10 um on the ground truth).",
+ "ground_truths": [
+  "LD-GT1"
+ ],
+ "validation": {
+  "n_images": 1,
+  "summary": "found F1 nuclei 0.744 -> 0.893, cells 0.705 -> 0.906; deep third found nuclei 0.33 -> 0.87, cells 0.23 -> 0.87; GT cells merged 63 -> 31 (vs the LD v1.2.2 settings the ground truth was drafted from)",
+  "objective": "mean over nuclei and cells of (F1 'found' + F1 at IoU 0.5) / 2: 'found' = one-to-one match where one object lies mostly inside the other (edges free); halves along X as tune / holdout",
+  "v1.2.2": {
+   "objective": 0.787,
+   "tune": 0.733,
+   "holdout": 0.699
+  },
+  "v1.2.3": {
+   "objective": 0.822,
+   "tune": 0.755,
+   "holdout": 0.778
+  },
+  "nuclei": {
+   "found_f1": [
+    0.744,
+    0.893
+   ],
+   "f1_50": [
+    0.741,
+    0.731
+   ],
+   "precision": [
+    0.99,
+    0.9
+   ],
+   "missed": [
+    184,
+    47
+   ]
+  },
+  "cells": {
+   "found_f1": [
+    0.705,
+    0.906
+   ],
+   "f1_50": [
+    0.678,
+    0.539
+   ],
+   "gt_cells_merged": [
+    63,
+    31
+   ]
+  },
+  "note": "pairs are [LD v1.2.2, LD v1.2.3]. The ground truth was drafted from the LD v1.2.2 output and corrected by hand (merged objects split, missed dim / deep objects added), so the scores weigh finding and separating objects more than their edges. The deep cells are found but drawn tighter than they were painted (cells F1@0.5 lower); the cells matched at IoU 0.5 are as many as before at every depth.",
+  "cell_diameter": 10.0
+ },
+ "not_used": "depth correction before the threshold (z_atten_correction: the deep LIVE cells merged, F1@0.5 0.52); a looser cell edge (0.05-0.10: cells merge); growing every body to a fraction of its own peak (0.1-0.3: bright cells too big); cell_diameter 15 alone; nuclei edge fraction 0.35 / 0.45 / 0.55 (0.40 best); nuclei_diameter 9; a wider edge margin.",
+ "settings": {
+  "nuclei_rescue_contrast": 0.0,
+  "nuclei_edge_fraction": 0.4,
+  "adapt_to_histograms": false,
+  "ld_min_brightness": {
+   "nuclear": 0.1,
+   "cytoplasmic": 0.2
+  },
+  "ld_edge_brightness": {
+   "nuclear": 0.1,
+   "cytoplasmic": 0.15
+  },
+  "ld_min_snr": 5.0,
+  "ld_depth_correction": 1.0,
+  "body_options": {
+   "z_elongation": 3.0,
+   "nuclei_saddle_dip": 0.9,
+   "nuclei_tall_volume_factor": 1.3,
+   "nuclei_tall_elongation_factor": 1.2
+  }
+ }
+}
