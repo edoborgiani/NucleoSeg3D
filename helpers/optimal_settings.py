@@ -8,12 +8,13 @@ was tuned against manual ground truths and is read here from
 
 ``version='best'`` (the default of `load_optimal_settings`) loads the
 version that scores best on the manual ground truths (`best_version`):
-v1.6.42 at present. Two settings files are compared on the ground truths
+v1.6.43 at present. Two settings files are compared on the ground truths
 both were scored on (nuclei mean F1, then F1@0.5), then by the number of
-ground truths (`compare_validation`). It is used by `NucleoSeg3D_v1.6.42.ipynb`
+ground truths (`compare_validation`). It is used by `NucleoSeg3D_v1.6.43.ipynb`
 and the LIVE/DEAD notebooks (`helpers.optimal_settings_ld`).
-`NucleoSeg3D_v1.6.41.ipynb` and `NucleoSeg3D_v1.6.4.ipynb` ask for their own
-version, so they keep their results.
+`NucleoSeg3D_v1.6.42.ipynb`, `NucleoSeg3D_v1.6.41.ipynb` and
+`NucleoSeg3D_v1.6.4.ipynb` ask for their own version, so they keep their
+results.
 
 - **v1.6.4**: tuned on four ground truths;
 - **v1.6.41**: re-tuned on six ground truths, each scored as a new image.
@@ -51,6 +52,24 @@ version, so they keep their results.
     every version, 0 = off) adds the dim nuclei a second pass at that gamma
     finds where none was found (not validated on a ground truth yet).
 
+- **v1.6.43**: checked on ten ground truths. The nuclei as v1.6.42 (no shared
+  value or histogram rule of gamma, contrast minimum and edge fraction kept
+  every image within 0.01 leave-one-image-out). The cell bodies (Cell 18)
+  have homogeneous sizes:
+
+  - a cell body larger than ``cyto_recover_nuclei_factor`` (2) x the median
+    (an agglomerate: a mass of marker-positive signal with one or few nuclei)
+    is searched for dim nuclei, with a relaxed contrast rule
+    (``cyto_recover_nuclei_contrast`` 0.4 x the median nucleus contrast,
+    outlined at ``cyto_recover_nuclei_edge`` 0.3 of their own contrast); the
+    nuclei found are added and the cells split again among them;
+  - a cell body still larger than ``cyto_max_volume_factor`` (2) x the median
+    keeps only the part nearest its nucleus (`cap_cell_sizes`).
+  - ``cyto_membrane_weight`` (``custom_settings``, off) makes a bright
+    membrane stain the border between touching cells; not in the validated
+    settings (it lowered the cell bodies of images whose membrane stain fills
+    the cells).
+
 In every version:
 
 - the NUCLEI contrast of every image is set from its own histogram
@@ -68,7 +87,7 @@ import functools
 import json
 from pathlib import Path
 
-VERSIONS = ("1.6.4", "1.6.41", "1.6.42")
+VERSIONS = ("1.6.4", "1.6.41", "1.6.42", "1.6.43")
 LATEST = VERSIONS[-1]
 # the settings files: <repository>/settings/
 SETTINGS_DIR = Path(__file__).resolve().parent.parent / "settings"
@@ -420,6 +439,14 @@ def cytoplasm_settings(opt):
         fill_holes_in_cells=opt["cyto_fill_holes"],
         grow_um=opt["cyto_grow_um"],
     )
+    if opt.get("cyto_max_volume_factor"):  # v1.6.43 (absent / 0 = off)
+        out["max_volume_factor"] = opt["cyto_max_volume_factor"]
+    if opt.get("cyto_membrane_weight") is not None:  # v1.6.43 (absent = as before)
+        out["membrane_weight"] = opt["cyto_membrane_weight"]
+    if opt.get("cyto_recover_nuclei_factor"):  # v1.6.43 (absent / 0 = off)
+        out["recover_nuclei_factor"] = opt["cyto_recover_nuclei_factor"]
+        out["recover_nuclei_contrast"] = opt.get("cyto_recover_nuclei_contrast", 0.4)
+        out["recover_nuclei_edge"] = opt.get("cyto_recover_nuclei_edge", 0.3)
     return out
 
 

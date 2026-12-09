@@ -24,7 +24,10 @@ i.e. deep, dim at depth, but not so noisy that nothing can be recovered.
 
 Evidence: on the GT9 ground truth completed at depth (deep nuclei added and
 checked by eye) mean F1 +0.027 (true positives 184 -> 200, false positives
-31 -> 35); the gate keeps the other ground truths stock. NOT validated
+31 -> 35); mean F1 over nine 0.5235 -> 0.5265; the gate keeps the other
+ground truths stock. GT9's completion is not independently confirmed (the
+same completion of GT1 was dropped: a second annotation confirmed 4 of its
+47 added nuclei). NOT validated
 leave-one-image-out: GT9 is the only scored ground truth that switches on,
 and the lower SNR limit was set after seeing that GT1 (SNR 4.3 at depth) is
 not helped. Hence off by default.

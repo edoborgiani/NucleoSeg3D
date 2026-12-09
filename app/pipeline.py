@@ -2,9 +2,9 @@
 
 Two analyses, as in the two notebooks:
 
-- ``mode="nuclei"``: nuclei segmentation (``NucleoSeg3D_v1.6.42.ipynb``,
+- ``mode="nuclei"``: nuclei segmentation (``NucleoSeg3D_v1.6.41.ipynb``,
   Cells 5-34): nuclei, cell bodies, PCM, marker-positive cells, aggregates;
-- ``mode="ld"``: LIVE/DEAD (``NucleoSeg3D_LD_v1.2.3.ipynb``, Cells 5-33):
+- ``mode="ld"``: LIVE/DEAD (``NucleoSeg3D_LD_v1.2.2.ipynb``, Cells 5-33):
   nuclei from the nuclear markers, cell bodies from the cytoplasmic markers,
   and a LIVE / DEAD / UNCLASSIFIED call for every cell.
 
@@ -132,8 +132,7 @@ class RunSettings:
     output_dir: str
     stain_rows: list                       # the stain table of the mode
     mode: str = "nuclei"                   # "nuclei" or "ld"
-    # validated settings file ("best" or e.g. "1.6.42"; LIVE/DEAD: the LD version, e.g. "1.2.3")
-    settings_version: str = "best"
+    settings_version: str = "best"         # validated settings file ("best" or e.g. "1.6.41")
     settings_path: str | None = None       # the settings file itself (overrides settings_version)
     roi: tuple = (0, 0, 0, 0, 0, 0)        # [x0, x1, y0, y1, z0, z1]; 0 = full range
     voxel_size: tuple = (None, None, None)  # (X, Y, Z) um, used only where the file has none
@@ -149,9 +148,7 @@ class RunSettings:
     # nuclei mode
     aggregate_distance_factor: float = 0.05
     pcm_thickness_factor: float = 0.05
-    # LIVE/DEAD mode. The bright-signal filter: from the LIVE/DEAD settings file
-    # (LD v1.2.3 on) unless ld_filter_by_hand; LD v1.2.2 always uses these values.
-    ld_filter_by_hand: bool = False
+    # LIVE/DEAD mode
     ld_min_brightness: float = 0.3
     ld_edge_brightness: float = 0.15
     ld_min_snr: float = 5.0
@@ -247,102 +244,45 @@ def _version_key(version):
     return [int(p) for p in re.findall(r"\d+", str(version))] or [0]
 
 
-def _settings_records(prefix, required=("settings",)):
-    """``{version: (path, source, record)}`` of the settings files
-    ``<prefix><version>.json`` of the app (``settings/``) and of
-    `user_settings_dir` (a file there replaces a bundled file of the same
-    version). Broken files are skipped with a message."""
+def settings_versions():
+    """The validated settings files, best first: the ones of the app
+    (``settings/``) and the ones added to `user_settings_dir` (a file there
+    replaces a bundled file of the same version).
+
+    Returns a list of dicts: ``version``, ``path``, ``source`` ('app' or
+    'added'), ``mean_f1``, ``f1_50``, ``n_ground_truths`` and ``best`` (the
+    best nuclei scores on the manual ground truths, compared on the ground
+    truths both files were scored on, as
+    ``helpers.optimal_settings.best_version``)."""
     from helpers import optimal_settings as osx
 
-    found = {}
+    found, records = {}, {}
     for source, folder in (("app", osx.SETTINGS_DIR), ("added", user_settings_dir())):
         if not folder.is_dir():
             continue
-        for path in sorted(folder.glob(f"{prefix}*.json")):
+        for path in sorted(folder.glob("optimal_settings_v*.json")):
             try:
                 record = json.loads(path.read_text(encoding="utf-8"))
                 if not isinstance(record.get("settings"), dict):
                     raise ValueError("no 'settings' block")
-                missing = [k for k in required if k not in record]
-                if missing:
-                    raise ValueError(f"no {', '.join(missing)}")
             except Exception as error:  # noqa: BLE001 - skip a broken file, say why
                 print(f"Settings file skipped ({path}): {error}")
                 continue
-            version = str(record.get("version") or path.stem.removeprefix(prefix))
-            found[version] = (str(path), source, record)
-    return found
-
-
-def settings_versions(mode="nuclei"):
-    """The validated settings of an analysis, best first.
-
-    Nuclei segmentation: the settings files ``optimal_settings_v<version>.json``
-    of the app and of `user_settings_dir`. ``best`` = the best nuclei scores on
-    the manual ground truths, compared on the ground truths both files were
-    scored on (as ``helpers.optimal_settings.best_version``). Each dict has
-    ``version``, ``path``, ``source`` ('app' or 'added'), ``mean_f1``,
-    ``f1_50``, ``n_ground_truths``, ``best`` and ``options`` (the opt-in
-    settings the file knows, e.g. ``nuclei_depth_window``).
-
-    LIVE/DEAD: the LIVE/DEAD settings files ``optimal_settings_ld_v<version>.json``
-    (LD v1.2.3 on: validated on a LIVE/DEAD ground truth, with the
-    bright-signal filter), plus LD v1.2.2 (the best nuclei settings with the
-    LIVE/DEAD changes, the bright-signal filter set in the panel). ``best`` =
-    the newest LIVE/DEAD settings file. Each dict has ``version``, ``path``,
-    ``source``, ``best``, ``summary``, ``nuclei_version`` and ``ld_filter``
-    (True when the file sets the bright-signal filter)."""
-    if mode == "ld":
-        found = _settings_records("optimal_settings_ld_v", ("nuclei_settings_version",))
-        out = [dict(version="1.2.2", path=None, source="app", best=False, ld_filter=False,
-                    nuclei_version="best",
-                    summary="the best nuclei settings with the LIVE/DEAD changes (no "
-                            "LIVE/DEAD ground truth); bright-signal filter set in the panel")]
-        for version, (path, source, record) in found.items():
-            out.append(dict(version=version, path=path, source=source, best=False,
-                            ld_filter=True,
-                            nuclei_version=str(record["nuclei_settings_version"]),
-                            summary=str((record.get("validation") or {}).get("summary") or "")))
-        newest = max((d for d in out if d["path"]), key=lambda d: _version_key(d["version"]),
-                     default=out[0])
-        newest["best"] = True
-        out.sort(key=lambda d: (not d["best"], [-p for p in _version_key(d["version"])]))
-        return out
-
-    from helpers import optimal_settings as osx
-
-    found = _settings_records("optimal_settings_v")
-    out, records = [], []
-    for version, (path, source, record) in found.items():
-        v = (record.get("validation") or {}).get("all") or {}
-        out.append(dict(version=version, path=path, source=source,
-                        mean_f1=float(v.get("mean_f1") or 0.0),
-                        f1_50=float(v.get("f1_50") or 0.0),
-                        n_ground_truths=len(record.get("ground_truths") or []),
-                        best=False,
-                        options=sorted(k for k in OPT_IN_SETTINGS if k in record["settings"])))
-        records.append(record)
+            version = str(record.get("version")
+                          or path.stem.removeprefix("optimal_settings_v"))
+            v = (record.get("validation") or {}).get("all") or {}
+            found[version] = dict(version=version, path=str(path), source=source,
+                                  mean_f1=float(v.get("mean_f1") or 0.0),
+                                  f1_50=float(v.get("f1_50") or 0.0),
+                                  n_ground_truths=len(record.get("ground_truths") or []),
+                                  best=False)
+            records[version] = record
+    out = list(found.values())
     if out:
-        out[osx.best_record_index(records)]["best"] = True
+        best = out[osx.best_record_index([records[d["version"]] for d in out])]
+        best["best"] = True
     out.sort(key=lambda d: (not d["best"], [-p for p in _version_key(d["version"])]))
     return out
-
-
-# Opt-in nuclei settings (v1.6.42, off by default, not validated
-# leave-one-image-out): name -> value that switches it on. The second pass and
-# the truncation rule work with every settings version (`load_optimal_settings`
-# adds them); the per-depth window needs a settings file that has it.
-OPT_IN_SETTINGS = {
-    "nuclei_depth_window": True,
-    "nuclei_drop_truncated": True,
-    "nuclei_second_pass_gamma": 1.0,
-}
-OPT_IN_EVERY_VERSION = ("nuclei_drop_truncated", "nuclei_second_pass_gamma")
-OPT_IN_LABELS = {
-    "nuclei_depth_window": "Per-depth NUCLEI contrast (deep stacks)",
-    "nuclei_drop_truncated": "Drop nuclei cut by the image border",
-    "nuclei_second_pass_gamma": "Second pass for dim nuclei",
-}
 
 
 # --------------------------------------------------------------------------
@@ -483,22 +423,8 @@ def _settings_result(s, opt, nuclei_diameter, mode_label):
         "Skipped steps": ", ".join(PROCESSING_STEPS[k] for k in s.skip_steps) or "none",
         "Depth correction": "on" if opt.get("z_atten_correction") else "off",
     }
-    if "ld_settings_version" in opt:
-        values["Settings"] = (f"LD v{opt['ld_settings_version']} "
-                              f"(nuclei settings v{opt.get('_version')})")
     for name, old, new, src in opt.get("_histogram_changes") or []:
         values[f"{name} (from the histogram)"] = f"{old} → {new}"
-    on = [OPT_IN_LABELS[k] for k in OPT_IN_SETTINGS if k in s.custom_settings]
-    if on:
-        values["Opt-in (not validated)"] = ", ".join(on)
-    if opt.get("_depth_window_note"):
-        values["Per-depth NUCLEI window"] = opt["_depth_window_note"]
-    snr = ((opt.get("_histogram_features") or {}).get("NUCLEI") or {}).get("snr")
-    if snr is not None and np.isfinite(snr) and snr < 20.0:
-        values["Warning"] = (f"high background in the NUCLEI channel (signal-to-noise "
-                             f"{snr:.1f}): dim nuclei may be missed"
-                             + ("" if opt.get("nuclei_second_pass_gamma") else
-                                "; try 'Second pass for dim nuclei'"))
     return Result("Settings used", values)
 
 
@@ -728,13 +654,11 @@ def _write_run_record(s, input_file, output_dir, opt, **extra):
 
 
 def _processing(s, im, stain_complete_df, opt, meta, zooms, step, correct_depth, remove_haze,
-                scale_original, translate, depth_window=lambda r_z: None):
+                scale_original, translate):
     """Cells 9-14 (both notebooks): normalize, resample, denoise + haze,
     contrast / gamma, smooth, equalize; a layer group per stage. The steps in
     ``s.skip_steps`` are skipped as in the notebooks (their input is passed
-    on unchanged; `complete_skipped_steps` completes the stages).
-    ``depth_window(r_z)``: the ``depth_window`` argument of
-    `run_contrast_gamma` at the current Z voxel size (nuclei v1.6.42)."""
+    on unchanged; `complete_skipped_steps` completes the stages)."""
     from helpers import notebook_helpers as nh
 
     skip = set(s.skip_steps)
@@ -781,8 +705,7 @@ def _processing(s, im, stain_complete_df, opt, meta, zooms, step, correct_depth,
 
     yield step()
     if not skipped("contrast"):
-        im = nh.run_contrast_gamma(im, stain_complete_df=stain_complete_df,
-                                   depth_window=depth_window(scale[0]))
+        im = nh.run_contrast_gamma(im, stain_complete_df=stain_complete_df)
         yield from _channel_layers(im['Adjusted image'], stain_complete_df, "CORRECTED", scale,
                                    "CORRECTED", translate)
 
@@ -803,7 +726,7 @@ def _processing(s, im, stain_complete_df, opt, meta, zooms, step, correct_depth,
 
 
 # --------------------------------------------------------------------------
-# Nuclei segmentation (NucleoSeg3D v1.6.42)
+# Nuclei segmentation (NucleoSeg3D v1.6.41)
 # --------------------------------------------------------------------------
 
 def _run_nuclei(s, input_file, output_dir):
@@ -853,7 +776,6 @@ def _run_nuclei(s, input_file, output_dir):
     osx.adapt_to_histograms(im['Original image'], stain_complete_df, opt)
     osx.set_nuclei_contrast(im['Original image'], stain_complete_df,
                             original_stain_complete_df, opt)
-    osx.check_depth_window(im['Original image'], stain_complete_df, opt, r_Z)  # opt-in
     if s.manual_contrast:
         confirmed = yield from _manual_contrast(
             s, im['Original image'], stain_complete_df, original_stain_complete_df,
@@ -872,8 +794,7 @@ def _run_nuclei(s, input_file, output_dir):
         s, im, stain_complete_df, opt, d["meta"], zooms, step,
         correct_depth=lambda im: osx.correct_depth(im, stain_complete_df, opt, voxel_z=r_Z),
         remove_haze=lambda im, scale: osx.remove_haze(im, stain_complete_df, opt, scale),
-        scale_original=scale_original, translate=translate,
-        depth_window=lambda r_z: osx.depth_window_settings(opt, r_z))
+        scale_original=scale_original, translate=translate)
 
     # ---- Cells 15-16: threshold, histograms ----------------------------------
     yield step()
@@ -1083,53 +1004,8 @@ def _exports(s, seg, labels_full_df, stain_df, stain_complete_df, input_file, r_
 
 
 # --------------------------------------------------------------------------
-# LIVE/DEAD (NucleoSeg3D LD v1.2.3)
+# LIVE/DEAD (NucleoSeg3D LD v1.2.2)
 # --------------------------------------------------------------------------
-
-def _load_ld_opt(s, osld):
-    """The LIVE/DEAD settings of ``s.settings_version`` (LD v1.2.2: the best
-    nuclei settings with the LIVE/DEAD changes; LD v1.2.3 on: the LIVE/DEAD
-    settings file ``s.settings_path``, on top of its nuclei settings, taken
-    from the settings folder when the app does not have them)."""
-    if s.settings_version in ("1.2.2", "best") and not s.settings_path:
-        if s.settings_version == "best":  # the newest LIVE/DEAD settings
-            best = settings_versions("ld")[0]
-            if best["path"]:
-                return osld.load_ld_settings(s.custom_settings, ld_path=best["path"],
-                                             path=_nuclei_settings_path(best["nuclei_version"]))
-        return osld.load_ld_settings(s.custom_settings, ld_version="1.2.2")
-    if not s.settings_path:
-        raise ValueError(f"No LIVE/DEAD settings file for LD v{s.settings_version}.")
-    record = json.loads(open(s.settings_path, encoding="utf-8").read())
-    return osld.load_ld_settings(
-        s.custom_settings, ld_path=s.settings_path,
-        path=_nuclei_settings_path(str(record["nuclei_settings_version"])))
-
-
-def _nuclei_settings_path(version):
-    """The nuclei settings file of ``version`` when it is only in the
-    settings folder (None = the app's own file)."""
-    for v in settings_versions("nuclei"):
-        if v["version"] == version:
-            return v["path"] if v["source"] == "added" else None
-    raise ValueError(f"The LIVE/DEAD settings need the nuclei settings v{version} "
-                     f"(optimal_settings_v{version}.json): copy it into the settings "
-                     f"folder {user_settings_dir()}.")
-
-
-def _ld_filter(s, opt, osld):
-    """The bright-signal filter (`ld_binary_threshold` keyword arguments) and
-    whether it was set in the panel: the LIVE/DEAD settings file's values
-    (LD v1.2.3 on), or the panel's when ``s.ld_filter_by_hand`` or the
-    settings have none (LD v1.2.2). The depth correction of the filter stays
-    the settings' value."""
-    validated = osld.ld_filter_settings(opt)
-    if validated is not None and not s.ld_filter_by_hand:
-        return validated, False
-    return {"min_brightness": s.ld_min_brightness, "edge_brightness": s.ld_edge_brightness,
-            "min_snr": s.ld_min_snr,
-            "depth_correction": (validated or {}).get("depth_correction", 0.0)}, True
-
 
 def _run_ld(s, input_file, output_dir):
     import time
@@ -1155,7 +1031,8 @@ def _run_ld(s, input_file, output_dir):
 
     # ---- Cells 4-7: settings, image, stain table ---------------------------
     yield step()
-    opt = _load_ld_opt(s, osld)
+    opt = osld.load_ld_settings(s.custom_settings, version=s.settings_version,
+                                path=s.settings_path)
     trig_stardist = resolve_stardist_flag(s.trig_stardist)
     d = _load(s, input_file, opt, stain_dict)
     im, stain_df, translate, is_2d = d["im"], d["stain_df"], d["translate"], d["is_2d"]
@@ -1217,14 +1094,12 @@ def _run_ld(s, input_file, output_dir):
         sauvola_weight=opt["sauvola_weight"],
         nuclear_conditions=nuclear_conditions,
     )
-    ld_filter, filter_by_hand = _ld_filter(s, opt, osld)
-    print("Bright-signal filter (" + ("set in the panel" if filter_by_hand
-                                      else f"LD v{opt['ld_settings_version']} settings")
-          + "): " + ", ".join(f"{k} = {v}" for k, v in ld_filter.items()))
     im = nh.ld_binary_threshold(
         im, stain_complete_df, nuclei_diameter, r_zxyz,
         nuclear_conditions=nuclear_conditions,
-        **ld_filter,
+        min_brightness=s.ld_min_brightness,
+        edge_brightness=s.ld_edge_brightness,
+        min_snr=s.ld_min_snr,
     )
     yield from _threshold_layers(im, stain_complete_df, scale, translate)
     ld_settings = {
@@ -1236,12 +1111,9 @@ def _run_ld(s, input_file, output_dir):
         'Use Cellpose (nuclei)': s.trig_cellpose,
         'Use StarDist (nuclei)': trig_stardist,
         'Use Cellpose (cell bodies)': s.trig_cellpose_cyto,
-        'LIVE/DEAD optimal settings': f"v{opt['ld_settings_version']}",
-        'LD min brightness': ld_filter['min_brightness'],
-        'LD edge brightness': ld_filter['edge_brightness'],
-        'LD min SNR': ld_filter['min_snr'],
-        'LD depth correction': ld_filter['depth_correction'],
-        'LD filter set in the app panel': filter_by_hand,
+        'LD min brightness': s.ld_min_brightness,
+        'LD edge brightness': s.ld_edge_brightness,
+        'LD min SNR': s.ld_min_snr,
         'Min positive fraction': s.min_positive_fraction,
         'LIVE/DEAD rule': s.ld_rule,
         'Skipped processing steps': '; '.join(skipped_steps) or 'none',

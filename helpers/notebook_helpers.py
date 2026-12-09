@@ -10339,6 +10339,148 @@ def grow_cells_xy(cells, distance_px):
                      for z in range(cells.shape[0])])
 
 
+def cap_cell_sizes(cells, nuclei, spacing, max_factor=2.0, reference_volume=None):
+    """v1.6.43: homogenize the cell-body sizes. The watershed gives every
+    nucleus all the stained voxels it reaches, so where the nuclei of
+    neighbouring cells were missed (dim images) one nucleus takes the cell
+    bodies of several cells: an agglomerate counted as one cell.
+
+    Every cell larger than ``max_factor`` x the reference volume (default: the
+    median volume of the cells, i.e. the typical cell body of the image) keeps
+    only that volume, the voxels nearest to its own nucleus (Euclidean
+    distance in um from the nucleus, ``spacing`` = (Z, Y, X) voxel size; the
+    piece connected to the nucleus); the rest becomes background. Cells
+    without a nucleus voxel are measured from their own centre. Cells at or
+    below the cap are not changed. ``max_factor`` <= 0: off.
+
+    Returns ``(cells, n_capped, reference_volume)`` (volumes in voxels)."""
+    cells = np.asarray(cells)
+    if max_factor is None or max_factor <= 0 or not cells.any():
+        return cells, 0, reference_volume
+    sizes = np.bincount(cells.ravel())
+    ids = np.flatnonzero(sizes)
+    ids = ids[ids > 0]
+    if reference_volume is None:
+        reference_volume = float(np.median(sizes[ids]))
+    cap = int(round(max_factor * reference_volume))
+    big = [int(i) for i in ids if sizes[i] > cap]
+    if not big:
+        return cells, 0, reference_volume
+    out = cells.copy()
+    spacing = np.asarray(spacing, dtype=float)
+    slices = ndi.find_objects(cells)
+    for i in big:
+        sl = slices[i - 1]
+        own = cells[sl] == i
+        seed = own & (np.asarray(nuclei)[sl] == i)
+        if not seed.any():  # no nucleus voxel: from the cell's own centre
+            c = np.round(ndi.center_of_mass(own)).astype(int)
+            pts = np.argwhere(own)
+            seed = np.zeros_like(own)
+            seed[tuple(pts[np.argmin(((pts - c) ** 2).sum(1))])] = True
+        dist = ndi.distance_transform_edt(~seed, sampling=spacing)
+        d = dist[own]
+        cut = np.partition(d, cap - 1)[cap - 1]
+        keep = own & (dist <= cut)
+        lab, n = ndi.label(keep)
+        if n > 1:  # the piece connected to the nucleus
+            on_seed = np.bincount(lab[seed & keep], minlength=n + 1)
+            on_seed[0] = 0
+            keep = lab == (int(np.argmax(on_seed)) if on_seed.any() else
+                           int(np.argmax(np.bincount(lab.ravel())[1:]) + 1))
+        region = out[sl]
+        region[own & ~keep] = 0
+    return out, len(big), reference_volume
+
+
+def recover_nuclei_in_agglomerates(cells, nuclei, nuclei_intensity, spacing, nuclei_diameter,
+                                   volume_factor=2.0, min_contrast=0.25, edge_level=None):
+    """v1.6.43: look for the dim nuclei of an agglomerate of cells.
+
+    A cell body larger than ``volume_factor`` x the median cell volume (a large
+    mass of marker-positive signal with one or few nuclei) is likely several
+    cells whose other nuclei were too dim for the nuclei threshold. Inside such
+    cell bodies, outside the nuclei already found, the NUCLEI channel
+    (``nuclei_intensity``, Z, Y, X; e.g. its 'Filtered image') is smoothed at
+    the nucleus scale and its local maxima (one per nucleus-sized
+    neighbourhood) are taken as nuclei when
+
+    - their contrast above the background (25th percentile of the smoothed
+      channel) is at least ``min_contrast`` x the median contrast of the
+      nuclei already found (the relaxed rule), and
+    - they are at least 0.6 nucleus diameters from every nucleus found.
+
+    Each is given a seed: the voxels within 0.4 nucleus diameters of the peak,
+    inside the cell body, brighter than half of its contrast. With
+    ``edge_level`` (0-1) the found nucleus is outlined instead as the other
+    nuclei are: the voxels connected to the peak, within 0.75 nucleus
+    diameters, brighter than background + ``edge_level`` x its contrast on
+    the lightly smoothed channel (so it scores as a nucleus, not a blob).
+
+    Returns ``(nuclei, n_added)``: the nuclei with the added seeds numbered
+    after the existing labels."""
+    cells = np.asarray(cells)
+    nuclei = np.asarray(nuclei)
+    if volume_factor is None or volume_factor <= 0 or not cells.any() or not nuclei.any():
+        return nuclei, 0
+    sizes = np.bincount(cells.ravel())
+    ids = np.flatnonzero(sizes)
+    ids = ids[ids > 0]
+    big_ids = ids[sizes[ids] > volume_factor * float(np.median(sizes[ids]))]
+    if not big_ids.size:
+        return nuclei, 0
+    spacing = np.asarray(spacing, dtype=float)
+    r_vox = 0.5 * float(nuclei_diameter) / spacing
+    sm = ndi.gaussian_filter(np.asarray(nuclei_intensity, dtype=np.float32), np.maximum(r_vox / 2, 0.5))
+    bg = float(np.percentile(sm[::2, ::2, ::2], 25))
+    nuc_ids = np.unique(nuclei)
+    nuc_ids = nuc_ids[nuc_ids > 0]
+    peaks = np.asarray(ndi.maximum(sm, nuclei, nuc_ids), dtype=float)
+    ref = float(np.median(peaks - bg))
+    if ref <= 0:
+        return nuclei, 0
+    region = np.isin(cells, big_ids) & (nuclei == 0)
+    dist = ndi.distance_transform_edt(nuclei == 0, sampling=spacing)
+    size = np.maximum(3, np.round(2 * r_vox).astype(int) | 1)
+    is_max = sm == ndi.maximum_filter(sm, size=tuple(size))
+    cand = np.argwhere(is_max & region & (sm - bg >= min_contrast * ref)
+                       & (dist >= 0.6 * float(nuclei_diameter)))
+    if not len(cand):
+        return nuclei, 0
+    out = nuclei.astype(np.int32, copy=True)
+    first_new = next_id = int(out.max()) + 1
+    radius = (0.75 if edge_level else 0.4) * float(nuclei_diameter)
+    rr = np.ceil(radius / spacing).astype(int)
+    fine = (ndi.gaussian_filter(np.asarray(nuclei_intensity, dtype=np.float32), 0.5)
+            if edge_level else None)
+    fbg = float(np.percentile(fine[::2, ::2, ::2], 25)) if edge_level else None
+    added = 0
+    for z, y, x in cand[np.argsort(-sm[tuple(cand.T)])]:
+        lo = np.maximum([z, y, x] - rr, 0)
+        hi = np.minimum(np.array([z, y, x]) + rr + 1, out.shape)
+        sl = tuple(slice(a, b) for a, b in zip(lo, hi))
+        if out[z, y, x] or (out[sl] >= first_new).any():  # on / next to a nucleus just added
+            continue
+        grid = np.ogrid[sl]
+        d2 = sum(((g - c) * s) ** 2 for g, c, s in zip(grid, (z, y, x), spacing))
+        ball = (d2 <= radius ** 2) & (out[sl] == 0)
+        if edge_level:
+            fpeak = float(fine[sl][tuple(np.array([z, y, x]) - lo)])
+            seed = ball & (fine[sl] >= fbg + edge_level * (fpeak - fbg))
+            lab, _ = ndi.label(seed)
+            centre = lab[tuple(np.array([z, y, x]) - lo)]
+            seed = lab == centre if centre else np.zeros_like(seed)
+        else:
+            peak = float(sm[z, y, x])
+            seed = ball & region[sl] & (sm[sl] >= bg + 0.5 * (peak - bg))
+        if not seed.any():
+            continue
+        out[sl][seed] = next_id
+        next_id += 1
+        added += 1
+    return out, added
+
+
 def _gradient_watershed_elevation(
     intensity_imgs,
     combined_mask,
@@ -10348,6 +10490,7 @@ def _gradient_watershed_elevation(
     w_intensity=1.0,
     w_gradient=1.0,
     ridge_imgs=None,
+    w_membrane=None,
 ):
     """Build a watershed elevation surface that splits touching cells where the
     marker signal itself dips or drops steeply, not just where two nuclei are
@@ -10397,6 +10540,10 @@ def _gradient_watershed_elevation(
         border between two cells, so these add a ``w_intensity``-weighted
         ridge where they are bright (the opposite of the intracellular
         markers in *intensity_imgs*, which are dim at the border).
+    w_membrane : float, optional
+        v1.6.43: weight of that membrane ridge on its own (None = ``w_intensity``,
+        as before). With no ``intensity_imgs`` and ``w_gradient`` 0 the surface
+        is distance + membrane only: the membrane decides the border.
 
     Returns
     -------
@@ -10442,7 +10589,7 @@ def _gradient_watershed_elevation(
     elevation = (
         w_distance * (1.0 - _norm_in_mask(distance))
         + w_intensity * intensity_term
-        + w_intensity * ridge_envelope
+        + (w_intensity if w_membrane is None else w_membrane) * ridge_envelope
         + w_gradient * gradient_norm
     )
     return elevation.astype(np.float32)
@@ -10474,6 +10621,11 @@ def segment_cytoplasm(
     mask_close_um=0.0,
     fill_holes_in_cells=False,
     grow_um=0.0,
+    max_volume_factor=0.0,
+    membrane_weight=None,
+    recover_nuclei_factor=0.0,
+    recover_nuclei_contrast=0.4,
+    recover_nuclei_edge=0.3,
 ):
     """
     Segment the cytoplasm, one cell per nucleus.
@@ -10573,6 +10725,26 @@ def segment_cytoplasm(
         overlapping its neighbours: the dim rim of the cell body below the
         stain threshold. Default 0 = off. (v1.6.41 settings: tuned on Cellpose
         cell bodies of the manual nuclei, ``validation/tune_cyto.py``.)
+    max_volume_factor : float
+        v1.6.43: cap every cell body at this many times the median cell volume
+        of the image (`cap_cell_sizes`): a cell that took the cytoplasm of
+        neighbours whose nuclei were missed keeps only the part nearest its
+        nucleus. Applied after the growth. Default 0 = off.
+    membrane_weight : float, optional
+        v1.6.43: weight of the membrane ridge in the split between touching
+        cells (`_gradient_watershed_elevation` ``w_membrane``). None = as
+        before (``intensity_weight`` with the gradient-aware split, not used
+        with the distance split). With ``split_by_intensity_gradient=False`` and
+        a value > 0 the split is distance + membrane: a bright membrane is the
+        border.
+    recover_nuclei_factor, recover_nuclei_contrast, recover_nuclei_edge : float
+        v1.6.43: cell bodies larger than ``recover_nuclei_factor`` x the median
+        cell volume are searched for dim nuclei (contrast >=
+        ``recover_nuclei_contrast`` x the median nucleus contrast, outlined at
+        ``recover_nuclei_edge`` of their own contrast;
+        `recover_nuclei_in_agglomerates`); the nuclei found are added to
+        'Nuclei' and the cells are split again among all the nuclei. Default
+        factor 0 = off (validated: 2.0, 0.4, 0.3).
 
     Returns
     -------
@@ -10647,17 +10819,49 @@ def segment_cytoplasm(
                 w_gradient=gradient_weight,
                 ridge_imgs=[apply_split_gamma(filt[:, :, :, c], split_gamma)
                             for c in membrane_channels],
+                w_membrane=membrane_weight,
             )
+        elif membrane_weight and membrane_channels:  # v1.6.43: distance + membrane
+            filt = im_final_stack['Filtered image']
+            elevation = _gradient_watershed_elevation(
+                [], combined_mask, spacing=(r_zZ, r_zY, r_zX),
+                smooth_sigma=gradient_smooth_sigma, w_distance=distance_weight,
+                w_intensity=0.0, w_gradient=0.0, w_membrane=membrane_weight,
+                ridge_imgs=[apply_split_gamma(filt[:, :, :, c], split_gamma)
+                            for c in membrane_channels])
+            print(f"Touching cells split by distance + membrane (membrane weight "
+                  f"{membrane_weight:g})")
         else:
             elevation = -ndi.distance_transform_edt(
                 combined_mask, sampling=[r_zZ, r_zY, r_zX]
             )
         im_out = watershed(elevation, nuclei_labels, mask=combined_mask)
+        if recover_nuclei_factor and recover_nuclei_factor > 0 and 'NUCLEI' in channel_index:
+            # v1.6.43: dim nuclei of the agglomerates, then the cells split again
+            nuclei_labels, n_rec = recover_nuclei_in_agglomerates(
+                im_out, nuclei_labels,
+                im_final_stack['Filtered image'][:, :, :, channel_index.index('NUCLEI')],
+                (r_zZ, r_zY, r_zX), nuclei_diameter, volume_factor=recover_nuclei_factor,
+                min_contrast=recover_nuclei_contrast, edge_level=recover_nuclei_edge)
+            print(f"Agglomerates (cell bodies > {recover_nuclei_factor:g} x the median): "
+                  f"{n_rec} dim nucleus/nuclei added (contrast >= {recover_nuclei_contrast:g} x "
+                  "the median nucleus)")
+            if n_rec:
+                combined_mask = combined_mask | (nuclei_labels > 0)
+                im_out = watershed(elevation, nuclei_labels, mask=combined_mask)
         if fill_holes_in_cells:
             im_out = fill_cell_holes(np.asarray(im_out, dtype=np.int32))
         if grow_um > 0:
             im_out = grow_cells_xy(np.asarray(im_out, dtype=np.int32),
                                    grow_um / float(np.mean([r_zX, r_zY])))
+        n_capped = 0
+        if max_volume_factor and max_volume_factor > 0:
+            im_out, n_capped, ref = cap_cell_sizes(
+                np.asarray(im_out, dtype=np.int32), nuclei_labels, (r_zZ, r_zY, r_zX),
+                max_factor=max_volume_factor)
+            print(f"Cell-body sizes homogenized: {n_capped} cell(s) above {max_volume_factor:g} x "
+                  f"the median cell volume ({ref * r_zX * r_zY * r_zZ:.0f} um^3) cut back to "
+                  "the part nearest their nucleus")
         completion = [f"{k} {v:g}" for k, v in (("mask closed over um", mask_close_um),
                                                  ("cells grown by um", grow_um)) if v > 0]
         if fill_holes_in_cells:
