@@ -190,16 +190,16 @@
     "nuclei_depth_window": {
       "status": "off by default; NOT validated leave-one-image-out",
       "gate": "stack >= 30 um deep and SNR of the deepest third between 5.8 and 20 (original NUCLEI channel)",
-      "ground_truths": "GT1 and GT9 completed at depth (deep nuclei with contrast >= 5x noise added, checked by eye); one more deep image with a count-only ground truth (193 nuclei)",
-      "mean_f1_off": 0.5202,
-      "mean_f1_with_gate": 0.5232,
+      "ground_truths": "GT9 completed at depth (deep nuclei with contrast >= 5x noise added, checked by eye); GT1 as annotated (its completed version was dropped: an independent second annotation of GT1 confirms only 4 of the 47 added nuclei); one more deep image with a count-only ground truth (193 nuclei)",
+      "mean_f1_off": 0.5235,
+      "mean_f1_with_gate": 0.5265,
       "per_image": {
         "GT1": {
           "depth_um": 58.4,
           "snr_bottom": 4.332,
           "gate_on": false,
-          "mean_f1_off": 0.2731,
-          "mean_f1_with_gate": 0.2731
+          "mean_f1_off": 0.3026,
+          "mean_f1_with_gate": 0.3026
         },
         "GT2": {
           "depth_um": 40.0,
@@ -260,7 +260,7 @@
       },
       "count_only_image": "gate on: 87 -> 118 of 193 nuclei found",
       "why_not_default": "only GT9 benefits among the scored ground truths, and the lower SNR limit (5.8, between GT1 4.3 and GT9 7.2) was set after seeing that GT1 is not helped; without the gate the window costs up to -0.026 mean F1 on a non-deep image; gates fitted on depth / SNR, a depth-dependent threshold and the z-attenuation correction all failed leave-one-image-out",
-      "scores_note": "mean F1 on the ground truths masked as for this check (GT1 and GT9 completed at depth): not comparable with validation.per_image"
+      "scores_note": "mean F1 on the ground truths masked as for this check (GT9 completed at depth): not comparable with validation.per_image"
     },
     "side_view_recovery": {
       "setting": "nuclei_depth_window_config.recover_shape_snr = 1.5 (with the per-depth window, gated stacks only; 0 = off)",
@@ -271,8 +271,8 @@
     "nuclei_drop_truncated": {
       "rule": "a nucleus cut by the top / bottom of the stack or by an XY border of the ROI counts only if more than half of it is inside (whole size predicted from its uncut directions; no fitted parameter)",
       "mean_f1_9_images": {
-        "without": 0.5227,
-        "with": 0.532
+        "without": 0.5257,
+        "with": 0.5354
       },
       "worst_image": -0.007,
       "caveat": "scored against ground truths redefined by the same rule (the annotators did paint many cut nuclei)"
