@@ -378,7 +378,7 @@ The segmentation settings were tuned against manually annotated 3D images (the g
 
 **Score.** Nuclei are matched to the annotation by overlap (IoU). F1@0.5 counts a nucleus as found when it overlaps its annotation by IoU ≥ 0.5; mean F1 averages the F1 over IoU 0.5–0.75, so it also rewards accurate outlines.
 
-**Which settings file is "best".** `version="best"` compares two settings files on the ground truths both were scored on (nuclei mean F1, then F1@0.5), then by the number of ground truths. Scores over different sets of images are not comparable: v1.6.42 scores lower than v1.6.41 over all its images only because three harder images were added (and v1.6.43 lower than v1.6.42 because of a tenth, low signal-to-noise image); on the six shared images its nuclei are identical and its cell bodies better.
+**Which settings file is "best".** `version="best"` compares two settings files on the ground truths both were scored on (nuclei mean F1, then F1@0.5), then by the number of ground truths. Scores over different sets of images are not comparable: v1.6.42 scores lower than v1.6.41 over all its images only because three harder images were added (and v1.6.43 lower than v1.6.42 because of a tenth, low signal-to-noise image). On the shared images the nuclei are identical: v1.6.42 against v1.6.41 on six, v1.6.43 against v1.6.42 on nine, and the cell bodies of each are better.
 
 ### v1.6.43: ten ground truths
 
