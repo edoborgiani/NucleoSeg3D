@@ -226,6 +226,8 @@ def load_optimal_settings(custom_settings=None, path=None, verbose=True, version
     # v1.6.42: opt-in second pass for high-background images (0 = off, every version)
     opt.setdefault("nuclei_second_pass_gamma", 0.0)
     opt.setdefault("nuclei_drop_truncated", False)  # v1.6.42: opt-in (every version)
+    # v1.6.43: opt-in membrane border between touching cells (None = off, every version)
+    opt.setdefault("cyto_membrane_weight", None)
     custom = dict(custom_settings or {})
     if "nuclei_depth_window_config" in custom:  # v1.6.42: merged into the file's config
         custom["nuclei_depth_window_config"] = {

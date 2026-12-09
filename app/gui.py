@@ -2,8 +2,8 @@
 
 A settings panel is docked on the right of napari:
 
-1. **Analysis**: nuclei segmentation (NucleoSeg3D v1.6.41) or LIVE/DEAD
-   (NucleoSeg3D LD v1.2.2), and the validated settings version (the
+1. **Analysis**: nuclei segmentation (NucleoSeg3D v1.6.43) or LIVE/DEAD
+   (NucleoSeg3D LD v1.2.3), and the validated settings version (the
    best-scoring one is marked and chosen by default). The rest of the panel
    follows the analysis chosen.
 2. **Image**: choose the image (LIVE/DEAD: optionally a separate DEAD image)
@@ -75,7 +75,7 @@ from app import pipeline, updates  # noqa: E402
 from helpers import notebook_helpers as nh  # noqa: E402
 
 APP_NAME = "NucleoSeg3D"
-APP_VERSION = "1.6.41"
+APP_VERSION = "1.6.43"
 
 IMAGE_FILTER = ("Microscopy images (" + " ".join(f"*{e}" for e in nh.SUPPORTED_IMAGE_EXTENSIONS)
                 + ");;All files (*)")
@@ -89,10 +89,12 @@ MODE_LABELS = {
     "ld": "LIVE/DEAD",
 }
 MODE_DESCRIPTIONS = {
-    "nuclei": "<i>NucleoSeg3D v1.6.41: nuclei, cell bodies, pericellular matrix, "
+    "nuclei": "<i>NucleoSeg3D v1.6.43: nuclei, cell bodies, pericellular matrix, "
               "marker-positive cells and aggregates.</i>",
-    "ld": "<i>NucleoSeg3D LD v1.2.2: nuclei from the nuclear markers, cell bodies from "
-          "the cytoplasmic markers, and a LIVE / DEAD call for every cell.</i>",
+    "ld": "<i>NucleoSeg3D LD v1.2.3: nuclei from the nuclear markers, cell bodies from "
+          "the cytoplasmic markers, and a LIVE / DEAD call for every cell. Cell diameter: "
+          "the XY diameter of a cell body as it looks in the image (validated: 10 µm, "
+          "calcein at 10x).</i>",
 }
 
 
@@ -760,9 +762,11 @@ class SegmentationPanel(QWidget):
         self.mode_description.setWordWrap(True)
         self.settings_version = QComboBox()
         self.settings_version.setToolTip(
-            "Validated segmentation settings (optimal_settings_v<version>.json): the app's own "
-            "and the ones added to the settings folder. ★ = the highest nuclei mean F1 on the "
-            "manual ground truths.")
+            "Validated segmentation settings: the app's own and the ones added to the settings "
+            "folder. Nuclei segmentation: optimal_settings_v<version>.json, ★ = the best nuclei "
+            "scores on the manual ground truths. LIVE/DEAD: optimal_settings_ld_v<version>.json, "
+            "★ = the newest (validated on a LIVE/DEAD ground truth).")
+        self.settings_version.currentIndexChanged.connect(self._on_settings_changed)
         reload_settings = QToolButton()
         reload_settings.setText("↻")
         reload_settings.setToolTip("Look for new settings files in the settings folder.")
@@ -770,14 +774,15 @@ class SegmentationPanel(QWidget):
         open_folder = QToolButton()
         open_folder.setText("Folder")
         open_folder.setToolTip(
-            "Open the settings folder: a settings file (optimal_settings_v<version>.json) "
-            f"copied there is listed here without updating the app.\n{pipeline.user_settings_dir()}")
+            "Open the settings folder: a settings file (optimal_settings_v<version>.json or "
+            "optimal_settings_ld_v<version>.json) copied there is listed here without updating "
+            f"the app.\n{pipeline.user_settings_dir()}")
         open_folder.clicked.connect(self._open_settings_folder)
         settings_row = QHBoxLayout()
         settings_row.addWidget(self.settings_version, 1)
         settings_row.addWidget(reload_settings)
         settings_row.addWidget(open_folder)
-        self._fill_settings_versions()
+        # filled by _on_mode_changed, once the whole panel exists
         form.addRow(mode_row)
         form.addRow(self.mode_description)
         form.addRow("Settings", settings_row)
@@ -923,6 +928,34 @@ class SegmentationPanel(QWidget):
         layout.addWidget(steps)
         self._update_steps_note()
 
+        # Nuclei mode: opt-in settings (v1.6.42, v1.6.43; off in the validated settings)
+        self.opt_in_group = QGroupBox("Opt-in options (not validated)")
+        opt_layout = QVBoxLayout(self.opt_in_group)
+        tips = {
+            "nuclei_depth_window":
+                "Deep stacks whose NUCLEI signal-to-noise drops with depth: a contrast window "
+                "per depth, applied only when the stack passes its depth / SNR test (see the "
+                "log and the Results window), with a side-view recovery of missed nuclei. "
+                "Needs settings v1.6.42 or later.",
+            "nuclei_drop_truncated":
+                "Remove the nuclei cut by the image border with less than half of them inside.",
+            "nuclei_second_pass_gamma":
+                "High-background NUCLEI channel (signal-to-noise < 20, flagged in the Results "
+                "window): add the dim nuclei a second pass at gamma 1.0 finds where none was "
+                "found. Also adds some false detections: check the nuclei in napari.",
+            "cyto_membrane_weight":
+                "Cell bodies: a bright membrane stain (a stain ticked Membrane) marks the "
+                "border between touching cells. Helps where the membrane stain is a thin ring "
+                "around each cell; lowers the cell bodies where it fills the cells.",
+        }
+        self.opt_in_boxes = {}
+        for key, label in pipeline.OPT_IN_LABELS.items():
+            box = QCheckBox(label)
+            box.setToolTip(tips[key])
+            self.opt_in_boxes[key] = box
+            opt_layout.addWidget(box)
+        layout.addWidget(self.opt_in_group)
+
         # Nuclei mode: compartments
         self.compartments = QGroupBox("Cell compartments")
         form = QFormLayout(self.compartments)
@@ -937,6 +970,12 @@ class SegmentationPanel(QWidget):
         # LIVE/DEAD mode: bright signal and call
         self.ld_group = QGroupBox("LIVE/DEAD call")
         form = QFormLayout(self.ld_group)
+        self.ld_filter_by_hand = QCheckBox("Set the bright-signal filter by hand")
+        self.ld_filter_by_hand.setToolTip(
+            "Off: the validated filter of the LIVE/DEAD settings (LD v1.2.3: one value per "
+            "localization, every cell judged at its own depth). On: the three values below, "
+            "for every marker. LD v1.2.2 settings have no filter: the values below are used.")
+        self.ld_filter_by_hand.toggled.connect(self._update_ld_filter)
         self.ld_min_brightness = _double(
             0.3, 0.0, 1.0, decimals=2, step=0.05, suffix="× bright cell",
             tooltip="LIVE/DEAD objects dimmer than this × the typical bright cell (above "
@@ -958,6 +997,7 @@ class SegmentationPanel(QWidget):
         self.ld_rule.addItem("Higher coverage wins (coverage)", "coverage")
         self.ld_rule.setToolTip("dead_priority: DEAD-positive -> DEAD, LIVE-positive only -> "
                                 "LIVE. coverage: the marker covering more of the cell wins.")
+        form.addRow(self.ld_filter_by_hand)
         form.addRow("Min brightness", self.ld_min_brightness)
         form.addRow("Edge brightness", self.ld_edge_brightness)
         form.addRow("Min signal / noise", self.ld_min_snr)
@@ -1027,32 +1067,65 @@ class SegmentationPanel(QWidget):
         self.setMinimumWidth(480)
 
     def _fill_settings_versions(self):
+        mode = self.mode()
         previous = self.settings_version.currentData()
         try:
-            versions = pipeline.settings_versions()
+            versions = pipeline.settings_versions(mode)
         except Exception as error:  # noqa: BLE001 - the run still works with 'best'
             print(f"Could not list the settings files: {error}")
             versions = []
+        self.settings_version.blockSignals(True)
         self.settings_version.clear()
         if not versions:
-            self.settings_version.addItem("best", {"version": "best", "path": None})
-            return
+            self.settings_version.addItem("best", {"version": "best", "path": None,
+                                                   "mode": mode})
         for i, v in enumerate(versions):
-            label = (f"v{v['version']}" + (" ★" if v["best"] else "")
+            v = dict(v, mode=mode)
+            label = (("LD " if mode == "ld" else "") + f"v{v['version']}"
+                     + (" ★" if v["best"] else "")
                      + (" [added]" if v["source"] == "added" else ""))
             self.settings_version.addItem(label, v)
-            self.settings_version.setItemData(
-                i, (("Best: " if v["best"] else "")
-                    + f"nuclei mean F1 {v['mean_f1']:.2f}, F1@0.5 {v['f1_50']:.2f} on "
-                      f"{v['n_ground_truths']} manual ground truths\n{v['path']}"),
-                Qt.ToolTipRole)
+            if mode == "ld":
+                tip = (("Newest LIVE/DEAD settings. " if v["best"] else "")
+                       + (f"Nuclei settings v{v['nuclei_version']}. " if v["path"] else "")
+                       + v["summary"] + (f"\n{v['path']}" if v["path"] else ""))
+            else:
+                tip = (("Best: " if v["best"] else "")
+                       + f"nuclei mean F1 {v['mean_f1']:.2f}, F1@0.5 {v['f1_50']:.2f} on "
+                         f"{v['n_ground_truths']} manual ground truths\n{v['path']}")
+            self.settings_version.setItemData(i, tip, Qt.ToolTipRole)
         # The best one is listed first and chosen; a version picked by hand
         # (not the best) stays chosen when the list is reloaded.
         index = 0
-        if previous and not previous.get("best"):
+        if previous and previous.get("mode") == mode and not previous.get("best"):
             index = next((i for i, v in enumerate(versions)
                           if v["version"] == previous.get("version")), 0)
         self.settings_version.setCurrentIndex(index)
+        self.settings_version.blockSignals(False)
+        self._on_settings_changed()
+
+    def _on_settings_changed(self, *_):
+        """The options that depend on the settings chosen."""
+        data = self.settings_version.currentData() or {}
+        options = set(data.get("options", ())) | set(pipeline.OPT_IN_EVERY_VERSION)
+        for key, box in self.opt_in_boxes.items():
+            box.setEnabled(key in options)
+            if key not in options:
+                box.setChecked(False)
+        # LD v1.2.2 settings have no bright-signal filter: the panel's values
+        has_filter = bool(data.get("ld_filter", True))
+        self.ld_filter_by_hand.setEnabled(has_filter)
+        if not has_filter:
+            self.ld_filter_by_hand.setChecked(True)
+        elif getattr(self, "_ld_filter_forced", False):
+            self.ld_filter_by_hand.setChecked(False)  # back to the validated filter
+        self._ld_filter_forced = not has_filter
+        self._update_ld_filter()
+
+    def _update_ld_filter(self, *_):
+        on = self.ld_filter_by_hand.isChecked()
+        for box in (self.ld_min_brightness, self.ld_edge_brightness, self.ld_min_snr):
+            box.setEnabled(on)
 
     def _open_settings_folder(self):
         from qtpy.QtCore import QUrl
@@ -1121,7 +1194,13 @@ class SegmentationPanel(QWidget):
             "multichannel image with the LIVE and DEAD channels (or the LIVE image only)" if ld
             else "microscopy image (.nd2, .tif, .czi, .lif, .oib)")
         self.compartments.setVisible(not ld)
+        self.opt_in_group.setVisible(not ld)
         self.ld_group.setVisible(ld)
+        # the validated cell diameter of each analysis, unless one was typed
+        defaults = {"nuclei": 20.0, "ld": 10.0}
+        if self.cell_diameter.value() == defaults["nuclei" if ld else "ld"]:
+            self.cell_diameter.setValue(defaults[mode])
+        self._fill_settings_versions()
         self.stain_hint.setText(
             "<i>Pick each condition's channel and type its marker. Each marker is "
             "<b>nuclear</b> or <b>cytoplasmic</b>. A counterstain that should make a cell LIVE "
@@ -1423,11 +1502,22 @@ class SegmentationPanel(QWidget):
             live_file=live_file,
             dead_file=dead_file,
             skip_steps=tuple(k for k, box in self.step_boxes.items() if not box.isChecked()),
-            custom_settings={"z_atten_correction": True} if self._depth_correction_on() else {},
+            ld_filter_by_hand=self.ld_filter_by_hand.isChecked(),
+            custom_settings=self._custom_settings(),
             export_vtk=self.export_vtk.isChecked(),
             export_stl=self.export_stl.isChecked(),
             export_fea=self.export_fea.isChecked(),
         )
+
+    def _custom_settings(self):
+        """Settings changed from the validated ones: depth correction and, in
+        nuclei mode, the opt-in options ticked."""
+        custom = {"z_atten_correction": True} if self._depth_correction_on() else {}
+        if self.mode() == "nuclei":
+            custom.update({key: pipeline.OPT_IN_SETTINGS[key]
+                           for key, box in self.opt_in_boxes.items()
+                           if box.isEnabled() and box.isChecked()})
+        return custom
 
     def run(self):
         self._guard(self._run)
@@ -1442,7 +1532,8 @@ class SegmentationPanel(QWidget):
         roi = self._check_roi()
         s = self.settings(self._file_info["input_file"], roi,
                           live_file=path if dead else None, dead_file=dead)
-        print(f"\n=== Run ({MODE_LABELS[s.mode]}, settings v{s.settings_version}): "
+        print(f"\n=== Run ({MODE_LABELS[s.mode]}, settings "
+              f"{self.settings_version.currentText() or s.settings_version}): "
               f"{os.path.basename(s.input_file)} -> {s.output_dir} ===")
         if s.skip_steps:
             print("Skipped processing steps: " + ", ".join(
@@ -1664,6 +1755,38 @@ def _smoke_test():
     assert len(added) == 1 and not added[0]["best"] and versions[-1] is added[0], versions
     print("Settings: " + ", ".join(f"v{v['version']}{' (best)' if v['best'] else ''}"
                                    f" [{v['source']}]" for v in versions))
+    assert bundled[0]["version"] == "1.6.43" and "nuclei_depth_window" in bundled[0]["options"]
+
+    # LIVE/DEAD settings: LD v1.2.3 (app) is the best; an added LD file (on top of
+    # the added nuclei settings 0.0.1) is listed, not as the best; LD v1.2.2 stays.
+    from helpers import optimal_settings_ld as osld
+    ld_bundled = pipeline.settings_versions("ld")
+    assert ld_bundled[0]["best"] and ld_bundled[0]["version"] == "1.2.3", ld_bundled
+    ld_record = json.loads(open(ld_bundled[0]["path"], encoding="utf-8").read())
+    ld_record.update(version="0.0.2", nuclei_settings_version="0.0.1")
+    with open(os.path.join(user_folder, "optimal_settings_ld_v0.0.2.json"), "w",
+              encoding="utf-8") as f:
+        json.dump(ld_record, f)
+    ld_versions = pipeline.settings_versions("ld")
+    assert [v["version"] for v in ld_versions] == ["1.2.3", "1.2.2", "0.0.2"], ld_versions
+    ld_added = ld_versions[-1]
+    assert ld_added["source"] == "added" and not ld_added["best"]
+    # bright-signal filter: from the LD v1.2.3 file, from the panel when asked / with v1.2.2
+    blank = dict(input_file="", output_dir="", stain_rows=[], mode="ld")
+    opt = osld.load_ld_settings({}, ld_version="1.2.3", verbose=False)
+    filt, by_hand = pipeline._ld_filter(pipeline.RunSettings(**blank), opt, osld)
+    assert not by_hand and filt["min_brightness"] == {"nuclear": 0.1, "cytoplasmic": 0.2}, filt
+    filt, by_hand = pipeline._ld_filter(
+        pipeline.RunSettings(**blank, ld_filter_by_hand=True, ld_min_brightness=0.4), opt, osld)
+    assert by_hand and filt["min_brightness"] == 0.4 and filt["depth_correction"] == 1.0, filt
+    opt = pipeline._load_ld_opt(pipeline.RunSettings(**blank, settings_version="1.2.2"), osld)
+    assert opt["ld_settings_version"] == "1.2.2"
+    assert pipeline._ld_filter(pipeline.RunSettings(**blank), opt, osld)[1]
+    opt = pipeline._load_ld_opt(pipeline.RunSettings(**blank), osld)  # 'best'
+    assert opt["ld_settings_version"] == "1.2.3" and opt["_version"] == "1.6.42", opt["_version"]
+    print("LIVE/DEAD settings: " + ", ".join(f"LD v{v['version']}"
+                                            f"{' (best)' if v['best'] else ''} [{v['source']}]"
+                                            for v in ld_versions))
 
     # Two channels: nuclei (bright spheres) and a cytoplasm stain around them.
     rng = np.random.default_rng(0)
@@ -1689,14 +1812,15 @@ def _smoke_test():
         assert len(channels) == 2, info
         assert pipeline.load_preview(path).shape == (16, 128, 128, 2)
 
-        # Nuclei segmentation, whole image, depth correction on
+        # Nuclei segmentation, whole image, depth correction and the opt-ins on
         rows = nh._default_stain_rows(channels)
         rows[0].update(marker="DAPI")
         rows[2].update(marker="ACTIN", intracellular=True)
         s = pipeline.RunSettings(input_file=path, output_dir=os.path.join(folder, "out"),
                                  stain_rows=rows, voxel_size=(0.5, 0.5, 1.0),
                                  nuclei_diameter=4.0, cell_diameter=8.0, use_setup=False,
-                                 custom_settings={"z_atten_correction": True})
+                                 custom_settings={"z_atten_correction": True,
+                                                  **pipeline.OPT_IN_SETTINGS})
         _smoke_run(s, "_segmentation.xlsx")
 
         # LIVE/DEAD on a ROI, contrast set "by hand", two processing steps skipped
@@ -1710,8 +1834,8 @@ def _smoke_test():
                                  stain_rows=rows, mode="ld", roi=(8, 120, 8, 120, 0, 16),
                                  voxel_size=(0.5, 0.5, 1.0), nuclei_diameter=4.0,
                                  cell_diameter=8.0, use_setup=False, manual_contrast=True,
-                                 settings_version=versions[-1]["version"],  # the added file
-                                 settings_path=versions[-1]["path"],
+                                 settings_version=ld_added["version"],  # the added LD file
+                                 settings_path=ld_added["path"],
                                  skip_steps=("contrast", "equalize"))
         _smoke_run(s, "_live_dead.xlsx")
     print(f"{APP_NAME} {APP_VERSION} smoke test OK (napari {napari.__version__}).")
